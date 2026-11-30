@@ -1,10 +1,11 @@
-// ICS parser + When I Work sync tests.
+// ICS parser + When I Work global store sync tests.
 // Run: node test_ics.mjs
 // Optional live check against a real feed (link is NEVER stored in the repo):
 //   WIW_FEED_URL='<calendar link>' node test_ics.mjs
 
 import {
   parseIcs,
+  parseShiftSummary,
   extractRoleFromSummary,
   parseIcsDateTime,
   unfoldIcsLines,
@@ -13,9 +14,9 @@ import {
 import {
   normalizeFeedUrl,
   extractFeedToken,
-  shiftsFromEvents,
-  getShiftsForDate,
-  storeShiftsFromEvents,
+  extractCalendarPath,
+  groupStoreShiftsForDate,
+  discoverFromEvents,
   assertIcsBody
 } from './src/services/wheniworkSync.js';
 
@@ -30,23 +31,19 @@ const pad = (n) => String(n).padStart(2, '0');
 const localKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const localHHmm = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 
-// ---------------------------------------------------------------------------
-// Fixture: same shape When I Work publishes (CRLF endings, folded lines,
-// escaped text, nested VALARM, UTC times).
-// ---------------------------------------------------------------------------
 const sampleFeed = [
   'BEGIN:VCALENDAR',
   'VERSION:2.0',
   'METHOD:PUBLISH',
-  'X-WR-CALNAME:Test Store Schedule',
+  'X-WR-CALNAME:Test Store Global Schedule',
   'X-WR-TIMEZONE:America/New_York',
   'BEGIN:VEVENT',
   'UID:111@wheniwork.com',
-  'DTSTART:20261108T123000Z',
-  'DTEND:20261108T153000Z',
-  'SUMMARY:Shift as Product Guide at Test Store',
+  'DTSTART:20261108T140000Z',
+  'DTEND:20261108T180000Z',
+  'SUMMARY:Jane Doe (Shift as Floor Lead at Test Store)',
   'LOCATION:Test Store\\n339 Queen St W',
-  'DESCRIPTION:Q4 Staff Meeting',
+  'DESCRIPTION:Managers Weekly TB',
   'BEGIN:VALARM',
   'TRIGGER:-PT120M',
   'ACTION:DISPLAY',
@@ -66,15 +63,17 @@ const sampleFeed = [
 
 console.log('\n— parseIcs —');
 const { calendarName, events } = parseIcs(sampleFeed);
-check('calendar name parsed', calendarName === 'Test Store Schedule', calendarName);
+check('calendar name parsed', calendarName === 'Test Store Global Schedule', calendarName);
 check('two events parsed', events.length === 2, `got ${events.length}`);
 
 const [ev1, ev2] = events;
 check('first event start is UTC-correct',
-  ev1.start instanceof Date && ev1.start.getTime() === Date.UTC(2026, 10, 8, 12, 30, 0),
+  ev1.start instanceof Date && ev1.start.getTime() === Date.UTC(2026, 10, 8, 14, 0, 0),
   String(ev1.start));
-check('first event end parsed', ev1.end.getTime() === Date.UTC(2026, 10, 8, 15, 30, 0));
+check('first event end parsed', ev1.end.getTime() === Date.UTC(2026, 10, 8, 18, 0, 0));
 check('location unescaped (\\n → newline)', ev1.location.includes('\n'), JSON.stringify(ev1.location));
+check('VALARM description does not overwrite VEVENT description',
+  ev1.description === 'Managers Weekly TB', JSON.stringify(ev1.description));
 check('second event (overnight) parsed', ev2.start.getTime() === Date.UTC(2026, 10, 10, 23, 0, 0));
 
 console.log('\n— line unfolding & text unescaping —');
@@ -86,48 +85,118 @@ check('escaped newline unescaped', unescapeIcsText('a\\nb') === 'a\nb');
 check('folded DESCRIPTION joined',
   ev2.description === 'This description is folded across two lines',
   JSON.stringify(ev2.description));
+
 console.log('\n— date parsing forms —');
 check('UTC form', parseIcsDateTime('20261108T123000Z')?.getTime() === Date.UTC(2026, 10, 8, 12, 30, 0));
 check('floating form (local midnight)', parseIcsDateTime('20261108T000000')?.getTime() === new Date(2026, 10, 8, 0, 0, 0).getTime());
 check('all-day form', parseIcsDateTime('20261108')?.getFullYear() === 2026);
 check('garbage returns null', parseIcsDateTime('not-a-date') === null);
 
-console.log('\n— role extraction —');
-check('basic summary', extractRoleFromSummary('Shift as Product Guide at Test Store') === 'Product Guide');
-check('role containing spaces', extractRoleFromSummary('Shift as Product Operations at Test Store') === 'Product Operations');
+console.log('\n— summary & role parsing —');
+const globalParsed = parseShiftSummary('Jane Doe (Shift as Floor Lead at Test Store)');
+check('global summary extracts employee name', globalParsed.employeeName === 'Jane Doe', JSON.stringify(globalParsed));
+check('global summary extracts role', globalParsed.role === 'Floor Lead', JSON.stringify(globalParsed));
+check('global summary extracts location', globalParsed.location === 'Test Store', JSON.stringify(globalParsed));
+check('dash variant extracts name & role', (() => {
+  const p = parseShiftSummary('John Smith - Shift as Product Guide at Test Store');
+  return p.employeeName === 'John Smith' && p.role === 'Product Guide';
+})());
+check('personal summary extracts role', extractRoleFromSummary('Shift as Product Operations at Test Store') === 'Product Operations');
 check('escaped comma role', extractRoleFromSummary('Shift as Lead, Senior at Test Store') === 'Lead, Senior');
 check('non-shift summary → null', extractRoleFromSummary('Q4 Staff Meeting') === null);
 
-console.log('\n— sync helpers —');
+console.log('\n— sync URL & calendar path helpers —');
 const scheme = ['webcal', '//'].join(':');
 const host = ['app', 'wheniwork', 'com'].join('.');
 const fakeToken = 'f'.repeat(40);
-const fakeUrl = `${scheme}${host}/calendar/${fakeToken}.ics`;
+const fakeGlobalUrl = `${scheme}${host}/calendar/${fakeToken}/153301/global.ics`;
+const fakeSingleUrl = `https://${host}/calendar/${fakeToken}.ics`;
 
 check('webcal scheme normalized to https',
-  normalizeFeedUrl(fakeUrl) === `https://${host}/calendar/${fakeToken}.ics`,
-  normalizeFeedUrl(fakeUrl));
-check('token extracted', extractFeedToken(fakeUrl) === fakeToken);
-check('https variant token extracted', extractFeedToken(`https://${host}/calendar/${fakeToken}/openshifts.ics`) === fakeToken);
-check('empty url handled', normalizeFeedUrl('') === '' && extractFeedToken('no token here') === null);
+  normalizeFeedUrl(fakeGlobalUrl) === `https://${host}/calendar/${fakeToken}/153301/global.ics`,
+  normalizeFeedUrl(fakeGlobalUrl));
+check('global calendar path preserves /<id>/global.ics',
+  extractCalendarPath(fakeGlobalUrl) === `${fakeToken}/153301/global.ics`,
+  extractCalendarPath(fakeGlobalUrl));
+check('single-token calendar path returns <token>.ics',
+  extractCalendarPath(fakeSingleUrl) === `${fakeToken}.ics`,
+  extractCalendarPath(fakeSingleUrl));
+check('token extracted from global url', extractFeedToken(fakeGlobalUrl) === fakeToken);
+check('empty url handled', normalizeFeedUrl('') === '' && extractCalendarPath('no token here') === null);
 
-console.log('\n— shift bucketing by local date —');
-// Bucket by the LOCAL start date of the UTC event; expected values computed
-// from the same Date object so the test is timezone-independent.
-const date1 = localKey(ev1.start);
-const date2 = localKey(ev2.start);
+console.log('\n— global store feed grouping (multi-segment shifts & auto-discovery) —');
+const globalFeed = [
+  'BEGIN:VCALENDAR',
+  'VERSION:2.0',
+  // Jane works 3 back-to-back segments on Nov 8
+  'BEGIN:VEVENT',
+  'UID:1@x',
+  'DTSTART:20261108T140000Z',
+  'DTEND:20261108T180000Z',
+  'SUMMARY:Jane Doe (Shift as Admin at Test Store)',
+  'END:VEVENT',
+  'BEGIN:VEVENT',
+  'UID:2@x',
+  'DTSTART:20261108T180000Z',
+  'DTEND:20261108T220000Z',
+  'SUMMARY:Jane Doe (Shift as Floor Lead at Test Store)',
+  'END:VEVENT',
+  'BEGIN:VEVENT',
+  'UID:3@x',
+  'DTSTART:20261108T220000Z',
+  'DTEND:20261108T223000Z',
+  'SUMMARY:Jane Doe (Shift as Admin at Test Store)',
+  'DESCRIPTION:Day log(s)',
+  'END:VEVENT',
+  // John works one segment on Nov 8
+  'BEGIN:VEVENT',
+  'UID:4@x',
+  'DTSTART:20261108T150000Z',
+  'DTEND:20261108T230000Z',
+  'SUMMARY:John Smith (Shift as Product Guide at Test Store)',
+  'END:VEVENT',
+  // Unmatched open shift
+  'BEGIN:VEVENT',
+  'UID:5@x',
+  'DTSTART:20261108T160000Z',
+  'DTEND:20261108T200000Z',
+  'SUMMARY:Shift as Product Guide at Test Store',
+  'END:VEVENT',
+  // Another person on a different day (should still be discovered for roster/roles)
+  'BEGIN:VEVENT',
+  'UID:6@x',
+  'DTSTART:20261109T140000Z',
+  'DTEND:20261109T220000Z',
+  'SUMMARY:Sam Lee (Shift as Product Operations at Test Store)',
+  'END:VEVENT',
+  'END:VCALENDAR'
+].join('\r\n');
 
-const shifts1 = shiftsFromEvents(events, date1);
-check('one shift on first date', shifts1.length === 1, `got ${shifts1.length}`);
-check('start time localized', shifts1[0].startTime === localHHmm(ev1.start), shifts1[0].startTime);
-check('end time localized', shifts1[0].endTime === localHHmm(ev1.end), shifts1[0].endTime);
-check('role extracted', shifts1[0].role === 'Product Guide', shifts1[0].role);
+const gEvents = parseIcs(globalFeed).events;
+const targetDate = localKey(new Date(Date.UTC(2026, 10, 8, 14, 0)));
+const { shifts, unmatched } = groupStoreShiftsForDate(gEvents, targetDate);
 
-const shifts2 = shiftsFromEvents(events, date2);
-check('overnight shift bucketed by start date', shifts2.length === 1);
-check('overnight end keeps raw HH:mm (past midnight)',
-  shifts2[0].endTime === localHHmm(ev2.end), shifts2[0].endTime);
-check('date with no shifts → empty', shiftsFromEvents(events, '2020-01-01').length === 0);
+check('two unique employees grouped for target date', shifts.length === 2, `got ${shifts.length}`);
+check('one unmatched open shift counted', unmatched === 1, `got ${unmatched}`);
+const jane = shifts.find(s => s.name === 'Jane Doe');
+check('Jane combined into 3 ordered segments', jane?.segments?.length === 3, JSON.stringify(jane));
+check('Jane outer start/end spans all segments',
+  jane?.startTime === localHHmm(new Date(Date.UTC(2026, 10, 8, 14, 0))) &&
+  jane?.endTime === localHHmm(new Date(Date.UTC(2026, 10, 8, 22, 30))),
+  `${jane?.startTime}-${jane?.endTime}`);
+check('Jane unique roles collected',
+  JSON.stringify(jane?.roles) === JSON.stringify(['Admin', 'Floor Lead']),
+  JSON.stringify(jane?.roles));
+check('Jane last segment keeps note', jane?.segments[2]?.note === 'Day log(s)', JSON.stringify(jane?.segments[2]));
+
+const discovered = discoverFromEvents(gEvents);
+check('discovers all 3 employees across entire feed', discovered.employees.length === 3, JSON.stringify(discovered.employees));
+check('Jane defaultRole is most frequent role (Admin)',
+  discovered.employees.find(e => e.name === 'Jane Doe')?.defaultRole === 'Admin',
+  JSON.stringify(discovered.employees));
+check('discovers all 4 unique roles across entire feed',
+  JSON.stringify(discovered.roles) === JSON.stringify(['Admin', 'Floor Lead', 'Product Guide', 'Product Operations']),
+  JSON.stringify(discovered.roles));
 
 console.log('\n— empty openshifts feed —');
 const emptyFeed = [
@@ -137,60 +206,12 @@ const emptyFeed = [
   'BEGIN:VEVENT',
   'UID:333@wheniwork.com',
   'DTSTART:20261108T120000Z',
-  'END:VEVENT', // no DTEND → skipped
-  'END:VCALENDAR'
-].join('\r\n');
-const emptyParsed = parseIcs(emptyFeed);
-check('event without DTEND dropped', emptyParsed.events.length === 0);
-
-// ---------------------------------------------------------------------------
-// Store-wide feed: one calendar with everyone's shifts, matched to roster names
-// ---------------------------------------------------------------------------
-console.log('\n— store feed matching —');
-const storeFeed = [
-  'BEGIN:VCALENDAR',
-  'VERSION:2.0',
-  'BEGIN:VEVENT',
-  'UID:900@x',
-  'DTSTART:20261108T123000Z',
-  'DTEND:20261108T203000Z',
-  'SUMMARY:Jane Doe - Shift as Product Guide at Test Store',
-  'END:VEVENT',
-  'BEGIN:VEVENT',
-  'UID:901@x',
-  'DTSTART:20261108T140000Z',
-  'DTEND:20261108T220000Z',
-  'SUMMARY:Shift as Lead at Test Store',
-  'DESCRIPTION:On duty\\: John Smith',
-  'END:VEVENT',
-  'BEGIN:VEVENT',
-  'UID:902@x',
-  'DTSTART:20261108T150000Z',
-  'DTEND:20261108T230000Z',
-  'SUMMARY:Shift as Product Guide at Test Store',
-  'DESCRIPTION:Open shift\\, not on the roster',
   'END:VEVENT',
   'END:VCALENDAR'
 ].join('\r\n');
-
-const testRoster = [
-  { name: 'Jane Doe', defaultRole: 'Product Guide' },
-  { name: 'John Smith', defaultRole: 'Lead' }
-];
-const storeEvents = parseIcs(storeFeed).events;
-const storeDate = localKey(new Date(Date.UTC(2026, 10, 8, 12, 30)));
-const storeShifts = storeShiftsFromEvents(storeEvents, testRoster, storeDate);
-
-check('three store events on the date', storeShifts.length === 3, `got ${storeShifts.length}`);
-check('name in SUMMARY matched', storeShifts[0]?.matched && storeShifts[0]?.employee?.name === 'Jane Doe');
-check('role still extracted from summary', storeShifts[0]?.shift?.role === 'Product Guide');
-check('name in DESCRIPTION matched', storeShifts[1]?.matched && storeShifts[1]?.employee?.name === 'John Smith');
-check('no-name event unmatched', storeShifts[2]?.matched === false, JSON.stringify(storeShifts[2]?.shift));
-check('unmatched shift still carries times', storeShifts[2]?.shift?.startTime === localHHmm(new Date(Date.UTC(2026, 10, 8, 15, 0))));
-check('matched count', storeShifts.filter(s => s.matched).length === 2);
+check('event without DTEND dropped', parseIcs(emptyFeed).events.length === 0);
 
 console.log('\n— bad / revoked links are errors, not empty calendars —');
-// When I Work returns HTTP 200 + this text for unknown tokens
 let badErr = null;
 try { assertIcsBody('That calendar does not exist.'); } catch (e) { badErr = e.message; }
 check('"That calendar does not exist." body throws', badErr && /not found or revoked/.test(badErr), badErr);
@@ -200,29 +221,14 @@ check('empty body throws', !!emptyErr, emptyErr);
 check('real (even event-less) calendar passes', assertIcsBody('BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR') !== undefined);
 check('leading whitespace tolerated', !!assertIcsBody('\r\n  BEGIN:VCALENDAR\r\nEND:VCALENDAR'));
 
-// ---------------------------------------------------------------------------
-// Optional live check — parses a real feed end-to-end (fetch → parse → bucket)
-// ---------------------------------------------------------------------------
 const liveUrl = process.env.WIW_FEED_URL;
 if (liveUrl) {
-  console.log('\n— LIVE feed check —');
+  console.log('\n— LIVE global feed check —');
   const { calendarName: name, events: liveEvents } = parseIcs(await (await fetch(normalizeFeedUrl(liveUrl))).text());
-  console.log(`  feed: ${name}`);
-  console.log(`  upcoming events: ${liveEvents.length}`);
-  const soon = new Date();
-  for (let i = 0; i < 3; i++) {
-    const key = localKey(soon);
-    const shifts = await getShiftsForDate(liveUrl, key);
-    if (shifts.length) {
-      for (const s of shifts) {
-        console.log(`  ${key}: ${s.startTime}–${s.endTime} (${s.role})`);
-      }
-    } else {
-      console.log(`  ${key}: no shifts`);
-    }
-    soon.setDate(soon.getDate() + 1);
-  }
+  const disc = discoverFromEvents(liveEvents);
+  console.log(`  feed: ${name} (${liveEvents.length} events, ${disc.employees.length} employees, ${disc.roles.length} roles)`);
   check('live feed parsed with events', liveEvents.length > 0, `${liveEvents.length} events`);
+  check('live feed discovered employees & roles', disc.employees.length > 0 && disc.roles.length > 0);
 }
 
 console.log(`\n${failed === 0 ? '✅' : '❌'} ${passed} passed, ${failed} failed\n`);

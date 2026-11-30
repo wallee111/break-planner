@@ -35,7 +35,8 @@ const CHECKS = [
     ['settings.view_range', 'migration_view_range.sql', 'settings', 'view_range'],
     ['settings.store_feed_url', 'migration_store_feed.sql', 'settings', 'store_feed_url'],
     ['employees.plan_date', 'migration_plan_date.sql', 'employees', 'plan_date'],
-    ['schedules.updated_at', 'migration_plan_date.sql', 'schedules', 'updated_at']
+    ['schedules.updated_at', 'migration_plan_date.sql', 'schedules', 'updated_at'],
+    ['employees.segments', 'migration_segments.sql', 'employees', 'segments']
 ];
 
 const probe = async (table, column) => {

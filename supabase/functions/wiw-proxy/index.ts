@@ -3,15 +3,17 @@
 // Proxies When I Work calendar feeds so the browser can fetch them
 // same-origin (the WIW calendar endpoint sends no CORS headers).
 //
-// Deploy:   supabase functions deploy wiw-proxy
+// Deploy:   supabase functions deploy wiw-proxy --no-verify-jwt --use-api
 // Configure (optional): set ALLOWED_ORIGIN to your deployed app origin.
-// Called as either:
+// Called as:
+//   /functions/v1/wiw-proxy/<feed-token>/<location-id>/global.ics
+//   /functions/v1/wiw-proxy/<feed-token>.ics
 //   /functions/v1/wiw-proxy?token=<feed-token>
-//   /functions/v1/wiw-proxy/<feed-token>.ics   (same shape as the dev proxy)
 //
-// Only hex feed tokens are accepted — this function will not fetch arbitrary
-// URLs. The upstream URL is assembled from parts on purpose so this source
-// file contains no complete calendar link (see .githooks/pre-commit).
+// Only hex feed tokens (with an optional numeric location id + /global.ics)
+// are accepted — this function cannot be used as an open proxy. The upstream
+// URL is assembled from parts so this source file contains no complete
+// calendar link (see .githooks/pre-commit).
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': Deno.env.get('ALLOWED_ORIGIN') ?? '*',
@@ -25,11 +27,22 @@ Deno.serve(async (req) => {
   }
 
   const url = new URL(req.url);
-  const fromPath = url.pathname.match(/([0-9a-f]{32,64})\.ics$/i);
-  const token = (fromPath?.[1] ?? url.searchParams.get('token') ?? '')
-    .toLowerCase();
+  const globalMatch = url.pathname.match(/([0-9a-f]{32,64})\/([0-9]+)\/global\.ics$/i);
+  const tokenMatch = url.pathname.match(/([0-9a-f]{32,64})\.ics$/i);
 
-  if (!/^[0-9a-f]{32,64}$/.test(token)) {
+  let calendarPath = '';
+  if (globalMatch) {
+    calendarPath = `${globalMatch[1].toLowerCase()}/${globalMatch[2]}/global.ics`;
+  } else if (tokenMatch) {
+    calendarPath = `${tokenMatch[1].toLowerCase()}.ics`;
+  } else {
+    const queryToken = (url.searchParams.get('token') ?? '').toLowerCase();
+    if (/^[0-9a-f]{32,64}$/.test(queryToken)) {
+      calendarPath = `${queryToken}.ics`;
+    }
+  }
+
+  if (!calendarPath) {
     return new Response('Bad request: missing or malformed feed token', {
       status: 400,
       headers: corsHeaders,
@@ -37,7 +50,7 @@ Deno.serve(async (req) => {
   }
 
   const host = ['app', 'wheniwork', 'com'].join('.');
-  const path = ['calendar', `${token}.ics`].join('/');
+  const path = ['calendar', calendarPath].join('/');
   const upstream = `https://${host}/${path}`;
 
   try {

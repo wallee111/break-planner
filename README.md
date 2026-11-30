@@ -34,9 +34,11 @@ store-specific.
 - **Auto-generated break plans.** Breaks are sized by shift length (e.g. ≤5h → one
   15-min break; 5–7h → 15 + 30-min meal; 7h+ → 2×15 + 30-min meal) and staggered
   so coverage rules hold where possible. Rules are editable on the Parameters tab.
-- **When I Work sync.** Paste each person's private WIW calendar link, or one
-  store-wide link, and **Sync WIW** builds the day's team with real shift times,
-  roles and generated breaks. No manual entry, and no Generate click needed.
+- **When I Work global store sync.** Paste your store's global WIW calendar link
+  (`…/<token>/<location-id>/global.ics`) once on the Employees tab. **Sync**
+  automatically discovers all employees and roles, groups multi-segment
+  role-switching shifts into each person's total daily shift, and generates
+  coverage-aware breaks. No manual roster setup required.
 - **Drag-and-drop timeline.** Move or resize shifts, drag breaks (they snap to 15
   min and swap on overlap), merge/unlink breaks, arrow-key nudging, live labor
   coverage chart.
@@ -99,6 +101,7 @@ In the Supabase dashboard → **SQL Editor**, run these files **in this order**:
 | 9 | `migration_store_feed.sql` | `settings.store_feed_url` (store-wide WIW link) |
 | 10 | `migration_plan_date.sql` | `employees.plan_date` + `schedules.updated_at` (a plan per day). Additive; assigns existing team rows to their last saved date |
 | 11 | `migration_settings_nullable.sql` | Unset settings are NULL (not `[]`), so deleting every rule saves and stays deleted |
+| 12 | `migration_segments.sql` | `employees.segments` JSONB (multi-segment role shifts within a day; additive & idempotent) |
 
 Then verify everything is in place:
 
@@ -124,9 +127,10 @@ npm run dev               # http://localhost:5173
 
 ## Daily workflow
 
-1. **Employees tab.** Build the roster once: name, default role, colour, and
-   optionally each person's WIW calendar link (*WIW Calendar Feed* column; save
-   with Enter). Or paste one store-wide link into **Store Feed** at the top.
+1. **Employees tab.** Paste your store's global When I Work calendar link
+   (`…/global.ics`) into **Store Global Calendar** and click **Sync Team & Roles**.
+   Employees and roles across the feed are added automatically (and can still be
+   edited or supplemented manually).
 2. **Parameters tab.** Set break rules (by shift length), coverage rules (minimum
    staff per role, `Any` = everyone) and roles/colours. Edits are a draft: a
    **Save changes / Discard** bar slides up as soon as anything changes, and
@@ -143,30 +147,30 @@ npm run dev               # http://localhost:5173
 
 ## When I Work sync
 
-### Two kinds of feed
+### Store Global Calendar Feed
 
-| Feed | Where to paste it | How shifts are matched |
-|---|---|---|
-| **Personal** (one person's schedule) | Employees → that person's *WIW Calendar Feed* | Every event belongs to that person. Role comes from the event title (`Shift as Product Guide at …`). |
-| **Store-wide** (e.g. a manager's full-store link) | Employees → **Store Feed** | Each event is matched to a roster member whose **name appears in the event title or description** (case-insensitive). Unmatched shifts are counted in the sync result: `N unmatched (not on roster)`. |
+Each store account uses a single **Store Global Calendar** link
+(`…/<token>/<location-id>/global.ics`, `https:` or `webcal:`), pasted on the
+**Employees** tab and stored in `settings.store_feed_url`.
 
-Both can be used together. A personal feed wins over the store feed for the same
-person.
-
-Get the link from When I Work's calendar subscription option. It is a `webcal:`
-or `https:` URL ending in `.ics`. The `openshifts.ics` variant only lists
-unassigned shifts and won't populate anyone.
+Get the link from When I Work's global store calendar subscription option. The
+`openshifts.ics` variant only lists unassigned shifts and won't populate anyone.
 
 ### What a sync does
 
-For the chosen date it fetches each feed, parses the iCalendar events
-([`src/utils/ics.js`](src/utils/ics.js), RFC 5545 folding/escaping, UTC times
-converted to local), then for each matched person:
+Syncing fetches the store's global feed (cached in memory for 5 minutes when
+stepping between days; **Sync WIW** forces a fresh pull), parses the iCalendar
+events ([`src/utils/ics.js`](src/utils/ics.js), RFC 5545 folding/escaping,
+`VALARM` skipped, UTC converted to local), and then:
 
-- adds them to the day's team, or updates their shift if already there
-- creates a colour for any new role
-- **generates their breaks** using your rules, merged into the existing plan.
-  People you didn't re-sync keep any manual break edits.
+- **Auto-discovers roles** across the entire feed and assigns distinct colours.
+- **Auto-discovers employees** across the entire feed and adds them to `roster`
+  with their most frequent role as `defaultRole`.
+- **Groups multi-segment shifts** for the selected day (e.g. `09:00–13:00 Admin`
+  → `13:00–17:00 Floor Lead` → `17:00–17:30 Admin`) into one daily team row while
+  preserving each segment's exact time window, role, and shift note.
+- **Generates breaks** using total worked hours across the day (excluding any
+  off-duty split-shift gaps) while honouring coverage rules per role segment.
 
 ### CORS proxy
 

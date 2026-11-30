@@ -1,124 +1,96 @@
 import { addMinutes, differenceInMinutes, parse, format, isWithinInterval, roundToNearestMinutes } from 'date-fns';
+import { roundToNearest15, parseShiftRange } from './time.js';
 
-const roundToNearest15 = (date) => roundToNearestMinutes(date, { nearestTo: 15, roundingMethod: 'round' });
+// ============================================================================
+// Shared helpers (segments, rules, coverage matching)
+// ============================================================================
 
 /**
- * Generates a schedule for employees based on rules.
+ * Normalize a coverage rule (supports both modern `roles[]` + `operator` and
+ * legacy single `role`) and test whether an employee's active roles satisfy it.
  */
-// Priority: Product Guide (3) > Lead (2) > Manager (1) > Associate (0)
-const ROLE_PRIORITY = {
-    'Product Guide': 3,
-    'Lead': 2,
-    'Manager': 1,
-    'Associate': 0
+export const matchesCoverageRule = (empRoles, rule) => {
+    const targetRoles = Array.isArray(rule.roles) && rule.roles.length > 0
+        ? rule.roles
+        : (rule.role ? [rule.role] : ['Any']);
+    if (targetRoles.includes('Any')) return true;
+
+    const roles = empRoles || [];
+    const operator = rule.operator || 'OR';
+    return operator === 'AND'
+        ? targetRoles.every(r => roles.includes(r))
+        : targetRoles.some(r => roles.includes(r));
 };
 
-const getPriority = (roles) => {
-    if (!roles || roles.length === 0) return 0;
-    // Use highest priority role
-    return Math.max(...roles.map(r => ROLE_PRIORITY[r] || 0));
+/**
+ * Return an employee's parsed working segments on `refDate`:
+ *   [{ start: Date, end: Date, roles: string[], note?: string }]
+ *
+ * When an employee has multi-segment shifts (e.g. synced from When I Work's
+ * global store feed), each segment keeps its exact time window and role.
+ * Otherwise falls back to the single [startTime, endTime] shift with emp.roles.
+ */
+export const getEmployeeSegments = (emp, refDate = new Date()) => {
+    if (Array.isArray(emp?.segments) && emp.segments.length > 0) {
+        const parsed = [];
+        let prevStart = null;
+        for (const seg of emp.segments) {
+            const range = parseShiftRange(seg.startTime, seg.endTime, refDate);
+            if (!range) continue;
+            let { start, end } = range;
+            if (prevStart && start < prevStart) {
+                start = addMinutes(start, 24 * 60);
+                end = addMinutes(end, 24 * 60);
+            }
+            prevStart = start;
+            const segRoles = seg.role ? [seg.role] : (emp.roles || []);
+            parsed.push({ start, end, roles: segRoles, note: seg.note || '' });
+        }
+        if (parsed.length > 0) return parsed;
+    }
+
+    const range = parseShiftRange(emp?.startTime, emp?.endTime, refDate);
+    if (!range) return [];
+    return [{ start: range.start, end: range.end, roles: emp.roles || [], note: '' }];
 };
 
-// Helper to find applicable rule with robustness for gaps
+/**
+ * Merge adjacent/overlapping segments into contiguous working spans:
+ *   [{ start: Date, end: Date }]
+ * Off-duty gaps between split shifts remain separate spans so breaks are
+ * never placed during unpaid gaps.
+ */
+export const getContiguousSpans = (segments) => {
+    if (!segments || segments.length === 0) return [];
+    const sorted = [...segments].sort((a, b) => a.start - b.start);
+    const spans = [{ start: sorted[0].start, end: sorted[0].end }];
+    for (let i = 1; i < sorted.length; i++) {
+        const prev = spans[spans.length - 1];
+        if (sorted[i].start <= prev.end) {
+            if (sorted[i].end > prev.end) prev.end = sorted[i].end;
+        } else {
+            spans.push({ start: sorted[i].start, end: sorted[i].end });
+        }
+    }
+    return spans;
+};
+
+/** Total worked minutes across all contiguous spans (excludes off-duty gaps). */
+export const getTotalWorkedMinutes = (emp, refDate = new Date()) => {
+    const spans = getContiguousSpans(getEmployeeSegments(emp, refDate));
+    return spans.reduce((sum, sp) => sum + differenceInMinutes(sp.end, sp.start), 0);
+};
+
+// Helper to find applicable break rule with tolerance for float precision / tiny gaps
 const findRule = (rules, durationHours) => {
-    // 1. Strict Match
+    if (!Array.isArray(rules) || rules.length === 0) return null;
     let rule = rules.find(r => durationHours >= r.minHours && durationHours < r.maxHours);
     if (rule) return rule;
-
-    // 2. Tolerance Match (handle float precision or tiny gaps)
-    // Check if we are "close enough" to a rule's range
     rule = rules.find(r => durationHours >= (r.minHours - 0.1) && durationHours < (r.maxHours + 0.1));
-    if (rule) return rule;
-
-    // 3. Fallback for "Exact Boundary" issues (e.g. duration 8, rule 0-8)
-    // If we are exactly at maxHours, and no "next rule" caught us, maybe we belong to the previous one?
-    // Or if we are below minHours of the first rule?
-
-    return null;
+    return rule || null;
 };
 
-export const calculateBreaks = (startTimeStr, endTimeStr, rules) => {
-    if (!startTimeStr || !endTimeStr) return [];
-
-    // Safety check for generic "Invalid Date" inputs
-    const start = parse(startTimeStr, 'HH:mm', new Date());
-    let end = parse(endTimeStr, 'HH:mm', new Date());
-
-    if (isNaN(start.getTime()) || isNaN(end.getTime())) {
-        console.warn('calculateBreaks received invalid times:', startTimeStr, endTimeStr);
-        return [];
-    }
-
-    // Handle overnight
-    if (end < start) {
-        end = addMinutes(end, 24 * 60);
-    }
-
-    const totalMinutes = differenceInMinutes(end, start);
-    const durationHours = totalMinutes / 60;
-
-    // Find applicable rule
-    const rule = findRule(rules, durationHours);
-    if (!rule) return [];
-
-    let breaks = [];
-
-    const count = (rule.paidBreaks || 0) + (rule.unpaidBreaks || 0);
-    if (count === 0) return [];
-
-    const segment = totalMinutes / (count + 1);
-
-    let breakIndex = 0;
-
-    // Add Paid Breaks
-    const paidCount = rule.paidBreaks || 0;
-    const paidDur = rule.paidDuration || 15; // Default safe duration
-
-    for (let i = 0; i < paidCount; i++) {
-        breakIndex++;
-        let breakStart = addMinutes(start, Math.round(segment * breakIndex));
-        breakStart = roundToNearest15(breakStart);
-
-        if (isNaN(breakStart.getTime())) continue; // Skip invalid calculations
-
-        breaks.push({
-            id: crypto.randomUUID(),
-            startTime: breakStart,
-            endTime: addMinutes(breakStart, paidDur),
-            duration: paidDur,
-            type: 'paid'
-        });
-    }
-
-    // Add Unpaid Breaks
-    const unpaidCount = rule.unpaidBreaks || 0;
-    const unpaidDur = rule.unpaidDuration || 30; // Default safe duration
-
-    for (let i = 0; i < unpaidCount; i++) {
-        breakIndex++;
-        let breakStart = addMinutes(start, Math.round(segment * breakIndex));
-        breakStart = roundToNearest15(breakStart);
-
-        if (isNaN(breakStart.getTime())) continue;
-
-        breaks.push({
-            id: crypto.randomUUID(),
-            startTime: breakStart,
-            endTime: addMinutes(breakStart, unpaidDur),
-            duration: unpaidDur,
-            type: 'unpaid'
-        });
-    }
-
-    // Sort by time
-    breaks.sort((a, b) => a.startTime - b.startTime);
-
-    return breaks;
-};
-
-// --- Smart Scheduling Logic ---
-
-// Helper to generate all 15-minute slots in a range
+// Generate all 15-minute slot start Dates in [start, end)
 const generateSlots = (start, end) => {
     const slots = [];
     let current = start;
@@ -129,317 +101,342 @@ const generateSlots = (start, end) => {
     return slots;
 };
 
-// Helper to get a time key for the map (e.g. "09:00")
-const getTimeKey = (date) => format(date, 'HH:mm');
-
-// Helper to get time range for shift
-const getShiftRange = (emp) => {
-    if (!emp.startTime || !emp.endTime) return null;
-
-    const start = parse(emp.startTime, 'HH:mm', new Date());
-    let end = parse(emp.endTime, 'HH:mm', new Date());
-
-    if (isNaN(start.getTime()) || isNaN(end.getTime())) return null;
-
-    if (end < start) end = addMinutes(end, 24 * 60);
-    return { start, end };
-};
+const getTimeKey = (date) => format(date, 'yyyy-MM-dd HH:mm');
 
 /**
- * CoverageMap: Tracks how many people are working in each 15m slot, per Role.
+ * Simple single-employee break calculator used when manually creating or
+ * resizing a single shift on the timeline.
+ */
+export const calculateBreaks = (startTimeStr, endTimeStr, rules) => {
+    const range = parseShiftRange(startTimeStr, endTimeStr);
+    if (!range) return [];
+
+    const { start, end } = range;
+    const totalMinutes = differenceInMinutes(end, start);
+    const durationHours = totalMinutes / 60;
+
+    const rule = findRule(rules, durationHours);
+    if (!rule) return [];
+
+    const paidCount = rule.paidBreaks || 0;
+    const unpaidCount = rule.unpaidBreaks || 0;
+    const count = paidCount + unpaidCount;
+    if (count === 0) return [];
+
+    const segment = totalMinutes / (count + 1);
+    const breaks = [];
+    let breakIndex = 0;
+
+    const paidDur = rule.paidDuration || 15;
+    for (let i = 0; i < paidCount; i++) {
+        breakIndex++;
+        const breakStart = roundToNearest15(addMinutes(start, Math.round(segment * breakIndex)));
+        if (isNaN(breakStart.getTime())) continue;
+        breaks.push({
+            id: crypto.randomUUID(),
+            startTime: breakStart,
+            endTime: addMinutes(breakStart, paidDur),
+            duration: paidDur,
+            type: 'paid'
+        });
+    }
+
+    const unpaidDur = rule.unpaidDuration || 30;
+    for (let i = 0; i < unpaidCount; i++) {
+        breakIndex++;
+        const breakStart = roundToNearest15(addMinutes(start, Math.round(segment * breakIndex)));
+        if (isNaN(breakStart.getTime())) continue;
+        breaks.push({
+            id: crypto.randomUUID(),
+            startTime: breakStart,
+            endTime: addMinutes(breakStart, unpaidDur),
+            duration: unpaidDur,
+            type: 'meal'
+        });
+    }
+
+    breaks.sort((a, b) => a.startTime - b.startTime);
+    return breaks;
+};
+
+// ============================================================================
+// Smart Coverage-Aware Scheduling
+// ============================================================================
+
+/**
+ * Tracks who is actively working in each 15-minute slot and which role(s)
+ * they hold during that exact slot. Supports multi-segment shifts, `Any`,
+ * `OR`, and `AND` coverage rules with full parity against validateSchedule.
  */
 class CoverageMap {
     constructor() {
-        this.totalMap = new Map(); // TimeKey -> TotalCount
-        this.roleMap = new Map(); // TimeKey -> Map<Role, Count>
+        // timeKey -> Map<empId, string[]>
+        this.slots = new Map();
     }
 
-    increment(start, end, roles = []) {
-        const slots = generateSlots(start, end);
-        slots.forEach(slot => {
+    addSegment(empId, start, end, roles = []) {
+        for (const slot of generateSlots(start, end)) {
             const key = getTimeKey(slot);
-
-            // Update Total
-            this.totalMap.set(key, (this.totalMap.get(key) || 0) + 1);
-
-            // Update Roles
-            if (!this.roleMap.has(key)) {
-                this.roleMap.set(key, new Map());
+            let active = this.slots.get(key);
+            if (!active) {
+                active = new Map();
+                this.slots.set(key, active);
             }
-            const timeRoles = this.roleMap.get(key);
-            roles.forEach(role => {
-                timeRoles.set(role, (timeRoles.get(role) || 0) + 1);
-            });
-        });
+            const existing = active.get(empId);
+            active.set(empId, existing ? Array.from(new Set([...existing, ...roles])) : [...roles]);
+        }
     }
 
-    decrement(start, end, roles = []) {
-        const slots = generateSlots(start, end);
-        slots.forEach(slot => {
-            const key = getTimeKey(slot);
-
-            // Update Total
-            const newTotal = (this.totalMap.get(key) || 0) - 1;
-            this.totalMap.set(key, newTotal);
-
-            // Update Roles
-            if (this.roleMap.has(key)) {
-                const timeRoles = this.roleMap.get(key);
-                roles.forEach(role => {
-                    timeRoles.set(role, (timeRoles.get(role) || 0) - 1);
-                });
-            }
-        });
+    bookBreak(empId, start, end) {
+        for (const slot of generateSlots(start, end)) {
+            const active = this.slots.get(getTimeKey(slot));
+            if (active) active.delete(empId);
+        }
     }
 
-    getMinCoverage(start, end, role = 'Any') {
+    /**
+     * Evaluate the coverage impact of `empId` taking a break over [start, end).
+     * Returns { valid, ruleViolationScore, surplusScore }.
+     */
+    scoreBreak(empId, start, end, minStaffRules) {
         const slots = generateSlots(start, end);
-        let min = Infinity;
-        slots.forEach(slot => {
-            const key = getTimeKey(slot);
-            let count = 0;
-            if (role === 'Any') {
-                count = this.totalMap.get(key) || 0;
-            } else {
-                const timeRoles = this.roleMap.get(key);
-                count = timeRoles ? (timeRoles.get(role) || 0) : 0;
+        if (slots.length === 0) return { valid: false, ruleViolationScore: -Infinity, surplusScore: 0 };
+
+        let ruleViolationScore = 0;
+        let surplusScore = 0;
+
+        for (const slot of slots) {
+            const active = this.slots.get(getTimeKey(slot));
+            if (!active || !active.has(empId)) {
+                return { valid: false, ruleViolationScore: -Infinity, surplusScore: 0 };
             }
-            if (count < min) min = count;
-        });
-        return min === Infinity ? 0 : min;
+            const myRoles = active.get(empId);
+
+            if (minStaffRules.length === 0) {
+                surplusScore += active.size - 1;
+                continue;
+            }
+
+            for (const rule of minStaffRules) {
+                if (!matchesCoverageRule(myRoles, rule)) continue;
+
+                let othersMatching = 0;
+                for (const [otherId, otherRoles] of active.entries()) {
+                    if (otherId !== empId && matchesCoverageRule(otherRoles, rule)) {
+                        othersMatching++;
+                    }
+                }
+
+                if (othersMatching < rule.count) {
+                    ruleViolationScore -= 1000 + (rule.count - othersMatching) * 100;
+                } else {
+                    surplusScore += (othersMatching - rule.count);
+                }
+            }
+        }
+
+        // Normalize surplus per slot so longer/shorter checks stay comparable
+        return {
+            valid: true,
+            ruleViolationScore,
+            surplusScore: surplusScore / slots.length
+        };
     }
 }
 
-/**
- * Finds the best start time for a break within a valid window.
- * Strategy: Maximize minimum coverage during the break.
- */
-const findBestBreakStart = (windowStart, windowEnd, durationMinutes, coverageMap, idealMidPoint, existingBreaks = [], minGap = 60, coverageRules = [], employeeRoles = []) => {
-    let bestStart = null;
-    let maxMinCoverage = -Infinity; // Now represents a "Score"
-    let minDistanceFromIdeal = Infinity;
-
-    // Iterate through potential start times in 15m increments
-    let current = roundToNearestMinutes(windowStart, { nearestTo: 15 });
-    if (current < windowStart) current = addMinutes(current, 15);
-    const lastPossibleStart = addMinutes(windowEnd, -durationMinutes);
-
-    while (current <= lastPossibleStart) {
-        const breakEnd = addMinutes(current, durationMinutes);
-
-        // 1. GAP CHECK
-        const isTooClose = existingBreaks.some(b => {
-            // Basic Overlap/Gap logic
-            if (current >= b.endTime) return differenceInMinutes(current, b.endTime) < minGap;
-            if (breakEnd <= b.startTime) return differenceInMinutes(b.startTime, breakEnd) < minGap;
-            return true; // Overlap
-        });
-
-        if (isTooClose) {
-            current = addMinutes(current, 15);
-            continue;
-        }
-
-        // 2. COVERAGE SCORE CALCULATION
-        // We want to maximize the 'Surplus' and AVOID violations.
-
-        let ruleViolationScore = 0; // Negative for violations
-        let surplusScore = 0;       // Positive for extra heads
-
-        // Temporarily 'take' the break to see effect
-        // (We don't modify map, we query it)
-        // logic: if getMinCoverage during break < MinRequired, it's a violation.
-
-        // Check Global Total Rule (Role='Any') explicitly if needed, or via rules list
-        // Check Specific Role Rules
-
-        // Optimization: We check coverage for this specific interval
-        // getMinCoverage returns the LOWEST count during the break window `[current, breakEnd)`
-
-        // Check each rule
-        coverageRules.forEach(rule => {
-            // Does this rule apply to ME? 
-            // If rule is for 'Manager', and I am NOT a manager, my break doesn't reduce Manager count (unless I am).
-            // Wait, if I am Not a Manager, my break reduces 'Any' count, but not 'Manager' count.
-            // So we only care if: role === 'Any' OR employeeRoles.includes(rule.role).
-
-            const isRelevant = rule.role === 'Any' || employeeRoles.includes(rule.role);
-            if (!isRelevant) return;
-
-            const currentMin = coverageMap.getMinCoverage(current, breakEnd, rule.role);
-            // Since I AM working right now (assumed), taking a break reduces count by 1.
-            // But wait, CoverageMap currently holds values Assuming I am working.
-            // So 'Actual Count During Break' = currentMin - 1.
-
-            const projectedCount = currentMin - 1;
-
-            if (projectedCount < rule.count) {
-                // VIOLATION!
-                // Heavy penalty.
-                ruleViolationScore -= 1000;
-                // Maybe weigh by magnitude of failure? 
-                ruleViolationScore -= (rule.count - projectedCount) * 100;
-            } else {
-                // No violation. Add to surplus.
-                // Prefer times with MORE people.
-                surplusScore += (projectedCount - rule.count);
-            }
-        });
-
-        // 3. Fallback logic: If no rules exist, just default to total coverage
-        if (coverageRules.length === 0) {
-            surplusScore = coverageMap.getMinCoverage(current, breakEnd, 'Any');
-        }
-
-        const totalScore = ruleViolationScore + surplusScore;
-        const dist = Math.abs(differenceInMinutes(current, idealMidPoint));
-
-        if (totalScore > maxMinCoverage) {
-            maxMinCoverage = totalScore;
-            minDistanceFromIdeal = dist;
-            bestStart = current;
-        } else if (totalScore === maxMinCoverage) {
-            // Tie-breaker
-            if (dist < minDistanceFromIdeal) {
-                minDistanceFromIdeal = dist;
-                bestStart = current;
-            }
-        }
-
-        current = addMinutes(current, 15);
+/** Map a worked-minute offset (0..totalWorkedMinutes) to a clock Date in spans. */
+const workedOffsetToDate = (spans, offsetMinutes) => {
+    let remaining = offsetMinutes;
+    for (const sp of spans) {
+        const len = differenceInMinutes(sp.end, sp.start);
+        if (remaining <= len) return addMinutes(sp.start, remaining);
+        remaining -= len;
     }
-
-    return bestStart || windowStart;
+    return spans[spans.length - 1].end;
 };
 
+/**
+ * Find the best 15-minute start time for a break within candidate windows,
+ * avoiding gaps/overlaps with existing breaks and maximizing coverage score.
+ */
+const findBestBreakStart = ({
+    empId,
+    spans,
+    targetAnchor,
+    zoneRadius,
+    durationMinutes,
+    coverageMap,
+    existingBreaks,
+    minGap,
+    minStaffRules
+}) => {
+    const evaluateCandidates = (useZoneWindow, enforceMinGap) => {
+        let bestStart = null;
+        let bestScore = -Infinity;
+        let bestDist = Infinity;
+
+        for (const sp of spans) {
+            const spanMins = differenceInMinutes(sp.end, sp.start);
+            if (spanMins < durationMinutes) continue;
+
+            // Keep 30m padding from span edges when the span is long enough
+            const pad = spanMins >= durationMinutes + 60 ? 30 : 0;
+            let winStart = addMinutes(sp.start, pad);
+            let winEnd = addMinutes(sp.end, -pad);
+
+            if (useZoneWindow) {
+                const zStart = addMinutes(targetAnchor, -zoneRadius);
+                const zEnd = addMinutes(targetAnchor, zoneRadius);
+                if (zStart > winStart) winStart = zStart;
+                if (zEnd < winEnd) winEnd = zEnd;
+                if (differenceInMinutes(winEnd, winStart) < durationMinutes) continue;
+            }
+
+            let current = roundToNearestMinutes(winStart, { nearestTo: 15 });
+            if (current < winStart) current = addMinutes(current, 15);
+            const lastPossibleStart = addMinutes(winEnd, -durationMinutes);
+
+            while (current <= lastPossibleStart) {
+                const breakEnd = addMinutes(current, durationMinutes);
+
+                const conflictsExisting = existingBreaks.some(b => {
+                    if (current >= b.endTime) return enforceMinGap && differenceInMinutes(current, b.endTime) < minGap;
+                    if (breakEnd <= b.startTime) return enforceMinGap && differenceInMinutes(b.startTime, breakEnd) < minGap;
+                    return true; // Direct overlap is always disallowed
+                });
+
+                if (!conflictsExisting) {
+                    const { valid, ruleViolationScore, surplusScore } = coverageMap.scoreBreak(
+                        empId,
+                        current,
+                        breakEnd,
+                        minStaffRules
+                    );
+                    if (valid) {
+                        const totalScore = ruleViolationScore + surplusScore;
+                        const dist = Math.abs(differenceInMinutes(current, targetAnchor));
+                        if (totalScore > bestScore || (totalScore === bestScore && dist < bestDist)) {
+                            bestScore = totalScore;
+                            bestDist = dist;
+                            bestStart = current;
+                        }
+                    }
+                }
+
+                current = addMinutes(current, 15);
+            }
+        }
+
+        return bestStart;
+    };
+
+    // 1. Ideal: inside anchor's zone window with full minGap
+    // 2. Fallback: anywhere in valid working spans with full minGap
+    // 3. Final fallback: anywhere in valid working spans without overlap
+    return (
+        evaluateCandidates(true, true)
+        || evaluateCandidates(false, true)
+        || evaluateCandidates(false, false)
+        || roundToNearest15(spans[0].start)
+    );
+};
 
 export const generateSchedule = (employees, rules, coverageRules = []) => {
-    // 1. Initialize Coverage Map with everyone present (Base State)
+    const refDate = new Date();
     const coverageMap = new CoverageMap();
+    const minStaffRules = (coverageRules || []).filter(r => r.type === 'min_staff');
 
-    // Sort employees by priority (Manager/Key roles first? Or maybe tightest constraints first?)
-    // Actually, sorting by LENGTH of shift descending might be better to place big blocks first.
-    // For now, let's stick to Start Time to be intuitive.
-    const sortedEmployees = [...employees].sort((a, b) => {
-        // Safe Parse Helper
-        const getSafeTime = (timeStr) => {
-            if (!timeStr) return Infinity; // Push to bottom
-            const d = parse(timeStr, 'HH:mm', new Date());
-            return isNaN(d.getTime()) ? Infinity : d.getTime();
-        };
-
-        const tA = getSafeTime(a.startTime);
-        const tB = getSafeTime(b.startTime);
-
-        if (tA !== tB) return tA - tB;
-        return getPriority(b.roles) - getPriority(a.roles); // Higher priority first
+    // Pre-parse segments & spans once per employee
+    const enriched = (employees || []).map(emp => {
+        const segments = getEmployeeSegments(emp, refDate);
+        const spans = getContiguousSpans(segments);
+        const totalWorkedMinutes = spans.reduce((sum, sp) => sum + differenceInMinutes(sp.end, sp.start), 0);
+        const earliestStart = spans.length > 0 ? spans[0].start.getTime() : Infinity;
+        return { emp, segments, spans, totalWorkedMinutes, earliestStart };
     });
 
-    // Populate initial coverage
-    sortedEmployees.forEach(emp => {
-        const range = getShiftRange(emp);
-        if (range) {
-            coverageMap.increment(range.start, range.end, emp.roles);
-        }
+    // Store-agnostic ordering: earliest start time first, then longer shifts first
+    enriched.sort((a, b) => {
+        if (a.earliestStart !== b.earliestStart) return a.earliestStart - b.earliestStart;
+        if (b.totalWorkedMinutes !== a.totalWorkedMinutes) return b.totalWorkedMinutes - a.totalWorkedMinutes;
+        return String(a.emp.name || '').localeCompare(String(b.emp.name || ''));
     });
 
-    return sortedEmployees.map(emp => {
-        const range = getShiftRange(emp);
+    // Populate initial coverage across every employee's actual working segments
+    for (const { emp, segments } of enriched) {
+        for (const seg of segments) {
+            coverageMap.addSegment(emp.id, seg.start, seg.end, seg.roles);
+        }
+    }
 
-        // Handle invalid range gracefully
-        if (!range) {
-            return {
-                employeeId: emp.id,
-                employeeName: emp.name,
-                breaks: []
-            };
+    return enriched.map(({ emp, spans, totalWorkedMinutes }) => {
+        if (spans.length === 0 || totalWorkedMinutes <= 0) {
+            return { employeeId: emp.id, employeeName: emp.name, breaks: [] };
         }
 
-        const { start, end } = range;
-        const shiftDurationHours = differenceInMinutes(end, start) / 60;
-
-        // Find Rule
+        const shiftDurationHours = totalWorkedMinutes / 60;
         const rule = findRule(rules, shiftDurationHours);
         if (!rule) {
-            return {
-                employeeId: emp.id,
-                employeeName: emp.name,
-                breaks: []
-            };
+            return { employeeId: emp.id, employeeName: emp.name, breaks: [] };
         }
 
-        const myBreaks = [];
-        const shiftMidPoint = addMinutes(start, differenceInMinutes(end, start) / 2);
-
-        // Gather all breaks needed
         const breaksToSchedule = [];
-        for (let i = 0; i < rule.unpaidBreaks; i++) breaksToSchedule.push({ type: 'meal', duration: rule.unpaidDuration });
-        for (let i = 0; i < rule.paidBreaks; i++) breaksToSchedule.push({ type: 'paid', duration: rule.paidDuration });
+        for (let i = 0; i < (rule.unpaidBreaks || 0); i++) {
+            breaksToSchedule.push({ type: 'meal', duration: rule.unpaidDuration || 30 });
+        }
+        for (let i = 0; i < (rule.paidBreaks || 0); i++) {
+            breaksToSchedule.push({ type: 'paid', duration: rule.paidDuration || 15 });
+        }
 
         if (breaksToSchedule.length === 0) {
             return { employeeId: emp.id, employeeName: emp.name, breaks: [] };
         }
 
-        // Generate Zones (Dynamic Relative Anchors)
+        // Compute evenly spaced anchors across total worked minutes
         const totalBreaks = breaksToSchedule.length;
-        const totalDuration = differenceInMinutes(end, start);
+        const shiftMidPoint = workedOffsetToDate(spans, totalWorkedMinutes / 2);
         const anchors = [];
         for (let i = 1; i <= totalBreaks; i++) {
-            anchors.push(addMinutes(start, totalDuration * (i / (totalBreaks + 1))));
+            anchors.push(workedOffsetToDate(spans, totalWorkedMinutes * (i / (totalBreaks + 1))));
         }
 
-        // Sort breaks: Meals first (largest duration)
+        // Schedule largest breaks (meals) first
         breaksToSchedule.sort((a, b) => b.duration - a.duration);
 
-        // Schedule each break
-        breaksToSchedule.forEach(brk => {
-            // Find best anchor
-            let bestAnchorIdx = -1;
+        const myBreaks = [];
+        const zoneRadius = totalWorkedMinutes * 0.15;
+        const MIN_GAP_MINUTES = 60;
 
+        for (const brk of breaksToSchedule) {
+            let bestAnchorIdx = -1;
             if (brk.type === 'meal') {
-                // For Meal: Find available anchor closest to local Shift Midpoint
                 let minD = Infinity;
                 anchors.forEach((anc, idx) => {
-                    if (anc === null) return; // Taken
+                    if (anc === null) return;
                     const d = Math.abs(differenceInMinutes(anc, shiftMidPoint));
                     if (d < minD) { minD = d; bestAnchorIdx = idx; }
                 });
             } else {
-                // For Rests: Chronological fill of remaining anchors
                 bestAnchorIdx = anchors.findIndex(a => a !== null);
             }
 
-            const targetAnchor = (bestAnchorIdx !== -1) ? anchors[bestAnchorIdx] : shiftMidPoint;
+            const targetAnchor = bestAnchorIdx !== -1 ? anchors[bestAnchorIdx] : shiftMidPoint;
             if (bestAnchorIdx !== -1) anchors[bestAnchorIdx] = null;
 
-            // DEFINE DYNAMIC ZONE WINDOW
-            // Zone Radius: 15% of Shift Duration
-            // E.g. 8h shift -> 1.2h radius -> 2.4h window around anchor.
-            const zoneRadius = totalDuration * 0.15;
-
-            let windowStart = addMinutes(targetAnchor, -zoneRadius);
-            let windowEnd = addMinutes(targetAnchor, zoneRadius);
-
-            // Hard Clamps
-            const hardStart = addMinutes(start, 30); // Start + 30m
-            const hardEnd = addMinutes(end, -30); // End - 30m
-
-            if (windowStart < hardStart) windowStart = hardStart;
-            if (windowEnd > hardEnd) windowEnd = hardEnd;
-
-            // If window collapsed, fallback to wider range
-            if (windowStart >= windowEnd) {
-                windowStart = hardStart;
-                windowEnd = hardEnd;
-            }
-
-            // Find Best Slot constrained to Zone
-            const MIN_GAP_MINUTES = 60;
-            const bestStart = findBestBreakStart(windowStart, windowEnd, brk.duration, coverageMap, targetAnchor, myBreaks, MIN_GAP_MINUTES, coverageRules, emp.roles);
+            const bestStart = findBestBreakStart({
+                empId: emp.id,
+                spans,
+                targetAnchor,
+                zoneRadius,
+                durationMinutes: brk.duration,
+                coverageMap,
+                existingBreaks: myBreaks,
+                minGap: MIN_GAP_MINUTES,
+                minStaffRules
+            });
             const bestEnd = addMinutes(bestStart, brk.duration);
 
-            // "Book" the break
-            coverageMap.decrement(bestStart, bestEnd, emp.roles);
+            coverageMap.bookBreak(emp.id, bestStart, bestEnd);
 
             myBreaks.push({
                 id: crypto.randomUUID(),
@@ -448,9 +445,8 @@ export const generateSchedule = (employees, rules, coverageRules = []) => {
                 duration: brk.duration,
                 type: brk.type
             });
-        });
+        }
 
-        // Ensure chronological order for final output
         myBreaks.sort((a, b) => a.startTime - b.startTime);
 
         return {
@@ -461,14 +457,13 @@ export const generateSchedule = (employees, rules, coverageRules = []) => {
     });
 };
 
-// Helper to check if a time is within a break
-// Break times are Date objects from the generator, but merged breaks and
-// schedules restored from JSON carry 'HH:mm' / ISO strings. Normalize to a
-// Date on the same day as `ref` so the interval check never sees an Invalid
-// Date (which silently counted the employee as "not on break").
+// ============================================================================
+// Validation
+// ============================================================================
+
 const toBreakDate = (value, ref) => {
     if (value instanceof Date) return value;
-    if (typeof value === 'string' && /^\d{2}:\d{2}$/.test(value)) return parse(value, 'HH:mm', ref);
+    if (typeof value === 'string' && /^\d{1,2}:\d{2}$/.test(value)) return parse(value, 'HH:mm', ref);
     return new Date(value);
 };
 
@@ -477,101 +472,90 @@ const isOnBreak = (time, breaks) => {
         const start = toBreakDate(b.startTime, time);
         const end = toBreakDate(b.endTime, time);
         if (isNaN(start) || isNaN(end) || end <= start) return false;
-        return isWithinInterval(time, { start, end: addMinutes(end, -1) }); // -1 to avoid overlap on exact boundary
+        return isWithinInterval(time, { start, end: addMinutes(end, -1) });
     });
 };
 
 export const validateSchedule = (schedule, employees, coverageRules) => {
     const warnings = [];
+    if (!schedule || schedule.length === 0 || !employees || employees.length === 0) return warnings;
 
-    if (!schedule || schedule.length === 0) return warnings;
+    const minStaffRules = (coverageRules || []).filter(r => r.type === 'min_staff');
+    if (minStaffRules.length === 0) return warnings;
 
-    // 1. Determine timeline range
+    const refDate = new Date();
     let minStart = new Date(8640000000000000);
     let maxEnd = new Date(-8640000000000000);
 
-    const empMap = new Map(employees.map(e => [e.id, e]));
+    // Pre-parse segments once per employee (handles multi-segment & overnight shifts)
+    const empSegmentsMap = new Map();
+    for (const emp of employees) {
+        const segments = getEmployeeSegments(emp, refDate);
+        empSegmentsMap.set(emp.id, segments);
+        for (const seg of segments) {
+            if (seg.start < minStart) minStart = seg.start;
+            if (seg.end > maxEnd) maxEnd = seg.end;
+        }
+    }
 
-    employees.forEach(emp => {
-        const start = parse(emp.startTime, 'HH:mm', new Date());
-        const end = parse(emp.endTime, 'HH:mm', new Date());
-        if (start < minStart) minStart = start;
-        if (end > maxEnd) maxEnd = end;
-    });
+    if (minStart >= maxEnd) return warnings;
 
-    if (minStart > maxEnd) return warnings;
-
-    // 2. Iterate through timeline in 15 minute increments
     let currentTime = minStart;
     while (currentTime < maxEnd) {
-        // Who is scheduled (on shift) vs. actually on the floor (not on break)
-        const scheduledEmployees = [];
-        const activeEmployees = [];
+        const scheduledRolesList = [];
+        const activeRolesList = [];
 
-        schedule.forEach(schedItem => {
-            const emp = empMap.get(schedItem.employeeId);
-            if (!emp) return;
+        for (const schedItem of schedule) {
+            const segments = empSegmentsMap.get(schedItem.employeeId);
+            if (!segments || segments.length === 0) continue;
 
-            // Check if emp is working at this time (within shift)
-            const shiftStart = parse(emp.startTime, 'HH:mm', new Date());
-            const shiftEnd = parse(emp.endTime, 'HH:mm', new Date());
+            // Collect active role(s) for this exact 15-minute slot
+            const slotRoles = [];
+            for (const seg of segments) {
+                if (currentTime >= seg.start && currentTime < seg.end) {
+                    for (const r of seg.roles) {
+                        if (!slotRoles.includes(r)) slotRoles.push(r);
+                    }
+                }
+            }
 
-            if (currentTime >= shiftStart && currentTime < shiftEnd) {
-                scheduledEmployees.push(emp);
-                // Check if on break
+            if (slotRoles.length > 0) {
+                scheduledRolesList.push(slotRoles);
                 if (!isOnBreak(currentTime, schedItem.breaks)) {
-                    activeEmployees.push(emp);
+                    activeRolesList.push(slotRoles);
                 }
             }
-        });
+        }
 
-        // 3. Check rules (across the full span of scheduled shifts — if people
-        // are scheduled, the store is open; store-hours gating was removed)
-        coverageRules.forEach(rule => {
-            if (rule.type === 'min_staff') {
-                // Normalize Rule
-                const targetRoles = rule.roles || (rule.role ? [rule.role] : ['Any']);
-                const operator = rule.operator || 'OR';
+        for (const rule of minStaffRules) {
+            const targetRoles = Array.isArray(rule.roles) && rule.roles.length > 0
+                ? rule.roles
+                : (rule.role ? [rule.role] : ['Any']);
+            const operator = rule.operator || 'OR';
 
-                const matches = (emp) => {
-                    if (targetRoles.includes('Any')) return true;
-                    const empRoles = emp.roles || [];
-                    return operator === 'AND'
-                        ? targetRoles.every(r => empRoles.includes(r)) // must have ALL target roles
-                        : targetRoles.some(r => empRoles.includes(r)); // AT LEAST ONE target role
-                };
+            const currentCount = activeRolesList.filter(roles => matchesCoverageRule(roles, rule)).length;
 
-                const currentCount = activeEmployees.filter(matches).length;
+            if (currentCount < rule.count) {
+                const scheduledCount = scheduledRolesList.filter(roles => matchesCoverageRule(roles, rule)).length;
+                const timeStr = format(currentTime, 'HH:mm');
 
-                if (currentCount < rule.count) {
-                    const scheduledCount = scheduledEmployees.filter(matches).length;
-                    const timeStr = format(currentTime, 'HH:mm');
+                let roleLabel = targetRoles.join(operator === 'AND' ? ' & ' : ' / ');
+                if (targetRoles.length > 3) roleLabel = `${targetRoles.length} Roles`;
 
-                    let roleLabel = targetRoles.join(operator === 'AND' ? ' & ' : ' / ');
-                    if (targetRoles.length > 3) roleLabel = `${targetRoles.length} Roles`;
+                const kind = scheduledCount < rule.count ? 'staffing' : 'break';
 
-                    // 'staffing': too few people are even SCHEDULED — no break
-                    //   plan can fix it; it comes from the shift schedule (WIW).
-                    // 'break': enough people are scheduled, but breaks take the
-                    //   floor below the minimum — a real break-planning conflict.
-                    const kind = scheduledCount < rule.count ? 'staffing' : 'break';
-
-                    warnings.push({
-                        time: timeStr,
-                        kind,
-                        message: kind === 'staffing'
-                            ? `Understaffed: ${scheduledCount} [${roleLabel}] scheduled, needs ${rule.count}`
-                            : `Break conflict: ${currentCount} [${roleLabel}] on the floor, needs ${rule.count}`
-                    });
-                }
+                warnings.push({
+                    time: timeStr,
+                    kind,
+                    message: kind === 'staffing'
+                        ? `Understaffed: ${scheduledCount} [${roleLabel}] scheduled, needs ${rule.count}`
+                        : `Break conflict: ${currentCount} [${roleLabel}] on the floor, needs ${rule.count}`
+                });
             }
-        });
+        }
 
         currentTime = addMinutes(currentTime, 15);
     }
-
-    // Deduplicate and group warnings
-    // (Group consecutive times) - basic grouping
 
     return warnings;
 };

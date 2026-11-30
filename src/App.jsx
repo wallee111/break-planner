@@ -23,13 +23,13 @@ const ProtectedApp = () => {
   return (
     <PlannerProvider>
       <MainLayout>
-        {children => {
-          switch (children) {
+        {(activeTab, requestTab) => {
+          switch (activeTab) {
             case 'schedule':
               return (
                 <div className="space-y-6">
                   {/* Timeline Config / View */}
-                  <TimelineView />
+                  <TimelineView onNavigate={requestTab} />
                 </div>
               );
             case 'employees':

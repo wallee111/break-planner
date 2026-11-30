@@ -1,8 +1,7 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { usePlanner } from '../../context/PlannerContext';
-import { Plus, Trash2, Edit2, Save, X, User, Clock, Briefcase, ArrowUp, ArrowDown, Link2, Check, AlertTriangle } from 'lucide-react';
+import { Plus, Trash2, Edit2, Save, X, User, ArrowUp, ArrowDown, Link2, Check, AlertTriangle, RefreshCw } from 'lucide-react';
 import { Button } from '../ui/Button';
-
 import { HexColorPicker } from 'react-colorful';
 
 const ColorPicker = ({ value, onChange }) => {
@@ -19,10 +18,10 @@ const ColorPicker = ({ value, onChange }) => {
         };
 
         if (isOpen) {
-            document.addEventListener("mousedown", handleClickOutside);
+            document.addEventListener('mousedown', handleClickOutside);
         }
         return () => {
-            document.removeEventListener("mousedown", handleClickOutside);
+            document.removeEventListener('mousedown', handleClickOutside);
         };
     }, [isOpen, close]);
 
@@ -44,7 +43,6 @@ const ColorPicker = ({ value, onChange }) => {
                 <div className="absolute top-full left-0 mt-2 z-50 animate-in fade-in zoom-in-95" ref={popover}>
                     <div className="bg-white p-3 rounded-xl shadow-xl border border-slate-200">
                         <HexColorPicker color={value || '#6366f1'} onChange={onChange} />
-                        {/* Preset Swatches for convenience - optional, but nice to keep some defaults? User said "instead of limited amount", but maybe quick picks are good. Let's stick to just the picker as requested for now to be clean. */}
                     </div>
                 </div>
             )}
@@ -52,69 +50,9 @@ const ColorPicker = ({ value, onChange }) => {
     );
 };
 
-// Per-row WIW calendar feed input. Paste a link, press Enter (or click the
-// save icon / tab away) and it persists to the roster. Saved links live in
-// Supabase (roster.feed_url) — never in the repository.
-const FeedCell = ({ feedUrl, onSave }) => {
-    const [draft, setDraft] = useState('');
-    const [touched, setTouched] = useState(false);
-    const [justSaved, setJustSaved] = useState(false);
-    const [saveError, setSaveError] = useState(false);
-
-    const saved = feedUrl || '';
-    // Show the saved value until the user starts typing; no state-sync effect
-    const value = touched ? draft : saved;
-    const dirty = value !== saved;
-
-    const save = async () => {
-        if (!dirty) return;
-        const ok = await onSave(value.trim());
-        if (!ok) {
-            // Save failed (DB error, offline, RLS) — do NOT pretend it worked
-            setSaveError(true);
-            setTimeout(() => setSaveError(false), 5000);
-            return;
-        }
-        setTouched(false);
-        setJustSaved(true);
-        setTimeout(() => setJustSaved(false), 2000);
-    };
-
-    return (
-        <div className="flex items-center gap-1.5">
-            <input
-                type="url"
-                value={value}
-                onChange={e => { setTouched(true); setDraft(e.target.value); }}
-                onKeyDown={e => {
-                    if (e.key === 'Enter') { e.preventDefault(); save(); }
-                    if (e.key === 'Escape') setTouched(false);
-                }}
-                onBlur={save}
-                placeholder="Paste WIW calendar link"
-                spellCheck="false"
-                className="w-56 h-9 px-2 rounded-md border border-slate-300 text-xs focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 outline-none"
-                title={feedUrl ? 'Saved — full link stored in the database' : 'Paste the employee\'s private When I Work calendar link'}
-            />
-            {justSaved ? (
-                <Check className="w-4 h-4 text-emerald-500 shrink-0" />
-            ) : saveError ? (
-                <AlertTriangle className="w-4 h-4 text-red-500 shrink-0" title="Save failed — check your connection and try again" />
-            ) : dirty ? (
-                <button onClick={save} className="text-indigo-500 hover:text-indigo-700 shrink-0" title="Save link">
-                    <Save className="w-4 h-4" />
-                </button>
-            ) : feedUrl ? (
-                <Link2 className="w-4 h-4 text-emerald-500 shrink-0" />
-            ) : null}
-        </div>
-    );
-};
-
-// Store-wide WIW feed input (header). One link containing the entire
-// store's schedule — sync matches each event to roster names. Stored in
-// settings (Supabase), never in the repository.
-const StoreFeedInput = ({ value, onSave }) => {
+// Store-wide global WIW feed card. One calendar link populates employees,
+// roles, and daily multi-segment shifts for the entire store.
+const StoreFeedCard = ({ value, onSave, onSync, isSyncing, syncFeedback }) => {
     const [draft, setDraft] = useState('');
     const [touched, setTouched] = useState(false);
     const [justSaved, setJustSaved] = useState(false);
@@ -125,63 +63,116 @@ const StoreFeedInput = ({ value, onSave }) => {
     const dirty = display !== saved;
 
     const save = async () => {
-        if (!dirty) return;
+        if (!dirty) return true;
         const ok = await onSave(display.trim());
         if (!ok) {
             setSaveError(true);
             setTimeout(() => setSaveError(false), 5000);
-            return;
+            return false;
         }
         setTouched(false);
         setJustSaved(true);
         setTimeout(() => setJustSaved(false), 2000);
+        return true;
+    };
+
+    const handleSyncClick = async () => {
+        if (dirty) {
+            const ok = await save();
+            if (!ok) return;
+        }
+        onSync();
     };
 
     return (
-        <div className="flex items-center gap-1.5">
-            <label
-                className="text-xs font-semibold text-slate-500 uppercase whitespace-nowrap"
-                title="A single calendar link containing the whole store's schedule (e.g. the manager's WIW link). Sync WIW matches each shift to employees by name."
-            >
-                Store Feed
-            </label>
-            <input
-                type="url"
-                value={display}
-                onChange={e => { setTouched(true); setDraft(e.target.value); }}
-                onKeyDown={e => {
-                    if (e.key === 'Enter') { e.preventDefault(); save(); }
-                    if (e.key === 'Escape') setTouched(false);
-                }}
-                onBlur={save}
-                placeholder="Store-wide WIW calendar link"
-                spellCheck="false"
-                className="w-64 h-9 px-2 rounded-md border border-slate-200 bg-slate-50 text-xs focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 outline-none"
-                title={value ? 'Saved — full link stored in the database' : 'Paste the store-wide schedule link'}
-            />
-            {justSaved ? (
-                <Check className="w-4 h-4 text-emerald-500 shrink-0" />
-            ) : saveError ? (
-                <AlertTriangle className="w-4 h-4 text-red-500 shrink-0" title="Save failed — check your connection and try again" />
-            ) : dirty ? (
-                <button onClick={save} className="text-indigo-500 hover:text-indigo-700 shrink-0" title="Save link">
-                    <Save className="w-4 h-4" />
-                </button>
-            ) : value ? (
-                <Link2 className="w-4 h-4 text-emerald-500 shrink-0" />
-            ) : null}
+        <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-200 space-y-2">
+            <div className="flex flex-col md:flex-row md:items-center gap-3">
+                <div className="flex items-center gap-2 shrink-0">
+                    <Link2 className={`w-4 h-4 ${value ? 'text-emerald-500' : 'text-slate-400'}`} />
+                    <span className="text-xs font-semibold text-slate-700 uppercase tracking-wider">
+                        Store Global Calendar
+                    </span>
+                </div>
+                <div className="flex-1 flex items-center gap-2">
+                    <input
+                        type="url"
+                        value={display}
+                        onChange={e => { setTouched(true); setDraft(e.target.value); }}
+                        onKeyDown={e => {
+                            if (e.key === 'Enter') { e.preventDefault(); save(); }
+                            if (e.key === 'Escape') setTouched(false);
+                        }}
+                        onBlur={save}
+                        placeholder="Paste When I Work global store calendar link (.../global.ics)"
+                        spellCheck="false"
+                        className="flex-1 h-9 px-3 rounded-lg border border-slate-200 bg-slate-50 text-xs focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 outline-none"
+                    />
+                    {justSaved && <Check className="w-4 h-4 text-emerald-500 shrink-0" title="Saved" />}
+                    {saveError && <AlertTriangle className="w-4 h-4 text-red-500 shrink-0" title="Save failed" />}
+                    {dirty && !justSaved && !saveError && (
+                        <button onClick={save} className="text-indigo-500 hover:text-indigo-700 shrink-0" title="Save link">
+                            <Save className="w-4 h-4" />
+                        </button>
+                    )}
+                </div>
+                <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={handleSyncClick}
+                    disabled={isSyncing || (!display.trim())}
+                    className="h-9 shrink-0"
+                >
+                    <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+                    {isSyncing ? 'Syncing…' : 'Sync Team & Roles'}
+                </Button>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                <span>
+                    Paste your store&apos;s When I Work global schedule link once — employees, roles, and daily shifts sync automatically.
+                </span>
+                {syncFeedback && (
+                    <span className={syncFeedback.type === 'error' ? 'text-red-600 font-medium' : 'text-emerald-600 font-medium'}>
+                        {syncFeedback.message}
+                    </span>
+                )}
+            </div>
         </div>
     );
 };
 
 export const EmployeeManager = () => {
-    const { roster, addToRoster, updateRosterEmployee, deleteFromRoster, roleColors, storeFeedUrl, updateStoreFeedUrl } = usePlanner();
+    const {
+        roster,
+        addToRoster,
+        updateRosterEmployee,
+        deleteFromRoster,
+        roleColors,
+        storeFeedUrl,
+        updateStoreFeedUrl,
+        syncFromWhenIWork,
+        planDate
+    } = usePlanner();
+
     const [isAdding, setIsAdding] = useState(false);
+    const [isSyncing, setIsSyncing] = useState(false);
+    const [syncFeedback, setSyncFeedback] = useState(null);
+
+    // Dynamic role list driven by Parameters + any roles currently on the roster
+    const availableRoles = useMemo(() => {
+        const set = new Set(Object.keys(roleColors || {}));
+        roster.forEach(r => { if (r.defaultRole) set.add(r.defaultRole); });
+        const list = Array.from(set).sort((a, b) => a.localeCompare(b));
+        return list.length > 0 ? list : ['Staff'];
+    }, [roleColors, roster]);
 
     // Sort State
     const [sortConfig, setSortConfig] = useState(() => {
-        const saved = localStorage.getItem('employee_manager_sort');
-        return saved ? JSON.parse(saved) : { key: 'name', direction: 'asc' };
+        try {
+            const saved = localStorage.getItem('employee_manager_sort');
+            return saved ? JSON.parse(saved) : { key: 'name', direction: 'asc' };
+        } catch {
+            return { key: 'name', direction: 'asc' };
+        }
     });
 
     useEffect(() => {
@@ -195,13 +186,7 @@ export const EmployeeManager = () => {
         }));
     };
 
-    // Persist a WIW calendar link pasted into the feed column.
-    // Returns the context result so the cell can show a failure state.
-    const handleSaveFeed = async (id, url) => {
-        return await updateRosterEmployee(id, { feedUrl: url });
-    };
-
-    const sortedRoster = [...roster].sort((a, b) => {
+    const sortedRoster = useMemo(() => [...roster].sort((a, b) => {
         const aVal = sortConfig.key === 'role' ? (a.defaultRole || '') : (a.name || '');
         const bVal = sortConfig.key === 'role' ? (b.defaultRole || '') : (b.name || '');
 
@@ -211,7 +196,7 @@ export const EmployeeManager = () => {
         if (strA < strB) return sortConfig.direction === 'asc' ? -1 : 1;
         if (strA > strB) return sortConfig.direction === 'asc' ? 1 : -1;
         return 0;
-    });
+    }), [roster, sortConfig]);
 
     // Edit State
     const [editingId, setEditingId] = useState(null);
@@ -220,24 +205,21 @@ export const EmployeeManager = () => {
     // New Employee State
     const [newEmp, setNewEmp] = useState({
         name: '',
-        defaultRole: 'Product Guide',
-        weeklyHours: 40
+        defaultRole: ''
     });
-
-    const roles = ['Product Guide', 'Lead', 'Manager'];
 
     const handleAdd = async (e) => {
         e.preventDefault();
         if (!newEmp.name.trim()) return;
 
         await addToRoster({
-            name: newEmp.name,
-            defaultRole: newEmp.defaultRole,
-            avatarColor: newEmp.avatarColor,
-        }); // Context handles ID generation
+            name: newEmp.name.trim(),
+            defaultRole: newEmp.defaultRole || availableRoles[0],
+            avatarColor: newEmp.avatarColor
+        });
 
         setIsAdding(false);
-        setNewEmp({ name: '', defaultRole: 'Product Guide', weeklyHours: 40 });
+        setNewEmp({ name: '', defaultRole: '' });
     };
 
     const startEdit = (emp) => {
@@ -251,21 +233,47 @@ export const EmployeeManager = () => {
         setEditForm({});
     };
 
+    const handleSyncFeed = async () => {
+        setIsSyncing(true);
+        setSyncFeedback(null);
+        try {
+            const res = await syncFromWhenIWork(planDate, { forceRefresh: true });
+            if (res.errors?.length) {
+                setSyncFeedback({ type: 'error', message: res.errors[0] });
+            } else {
+                const parts = [];
+                if (res.newRoster > 0) parts.push(`${res.newRoster} new employees`);
+                if (res.newRoles > 0) parts.push(`${res.newRoles} new roles`);
+                parts.push(`${res.added + res.updated} shifts for ${planDate}`);
+                setSyncFeedback({ type: 'success', message: `Synced: ${parts.join(', ')}` });
+            }
+        } catch (e) {
+            setSyncFeedback({ type: 'error', message: e.message || 'Sync failed' });
+        } finally {
+            setIsSyncing(false);
+        }
+    };
+
     return (
         <div className="space-y-6">
+            <StoreFeedCard
+                value={storeFeedUrl}
+                onSave={updateStoreFeedUrl}
+                onSync={handleSyncFeed}
+                isSyncing={isSyncing}
+                syncFeedback={syncFeedback}
+            />
+
             <header className="flex flex-wrap justify-between items-center gap-4">
                 <div>
-                    <h2 className="text-xl font-bold text-slate-800">Team Roster</h2>
-                    <p className="text-slate-500 text-sm">Manage your master list of employees.</p>
+                    <h2 className="text-xl font-bold text-slate-800">Team Roster ({roster.length})</h2>
+                    <p className="text-slate-500 text-sm">Auto-populated from your store calendar, or add/edit team members manually.</p>
                 </div>
-                <div className="flex items-center gap-4">
-                    <StoreFeedInput value={storeFeedUrl} onSave={updateStoreFeedUrl} />
-                    {!isAdding && (
-                        <Button onClick={() => setIsAdding(true)} className="bg-indigo-600 text-white hover:bg-indigo-700">
-                            <Plus className="w-4 h-4 mr-2" /> Add Employee
-                        </Button>
-                    )}
-                </div>
+                {!isAdding && (
+                    <Button onClick={() => setIsAdding(true)} className="bg-indigo-600 text-white hover:bg-indigo-700">
+                        <Plus className="w-4 h-4 mr-2" /> Add Employee
+                    </Button>
+                )}
             </header>
 
             {/* Add Form */}
@@ -274,7 +282,7 @@ export const EmployeeManager = () => {
                     <h3 className="font-semibold text-indigo-900 mb-4 flex items-center gap-2">
                         <User className="w-4 h-4" /> New Team Member
                     </h3>
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
                         <div>
                             <label className="block text-xs font-medium text-slate-500 mb-1">Full Name</label>
                             <input
@@ -289,11 +297,11 @@ export const EmployeeManager = () => {
                         <div>
                             <label className="block text-xs font-medium text-slate-500 mb-1">Default Role</label>
                             <select
-                                value={newEmp.defaultRole}
+                                value={newEmp.defaultRole || availableRoles[0]}
                                 onChange={e => setNewEmp({ ...newEmp, defaultRole: e.target.value })}
                                 className="w-full h-10 px-3 rounded-lg border border-slate-200 shadow-sm text-sm focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 outline-none transition-all"
                             >
-                                {roles.map(r => <option key={r} value={r}>{r}</option>)}
+                                {availableRoles.map(r => <option key={r} value={r}>{r}</option>)}
                             </select>
                         </div>
                     </div>
@@ -310,7 +318,7 @@ export const EmployeeManager = () => {
                     <thead className="bg-slate-50">
                         <tr>
                             <th
-                                className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider cursor-pointer hover:bg-slate-100 hover:text-indigo-600 transition-colors group"
+                                className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider cursor-pointer hover:bg-slate-100 hover:text-indigo-600 transition-colors"
                                 onClick={() => handleSort('name')}
                             >
                                 <div className="flex items-center gap-1">
@@ -319,7 +327,7 @@ export const EmployeeManager = () => {
                                 </div>
                             </th>
                             <th
-                                className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider cursor-pointer hover:bg-slate-100 hover:text-indigo-600 transition-colors group"
+                                className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider cursor-pointer hover:bg-slate-100 hover:text-indigo-600 transition-colors"
                                 onClick={() => handleSort('role')}
                             >
                                 <div className="flex items-center gap-1">
@@ -327,15 +335,14 @@ export const EmployeeManager = () => {
                                     {sortConfig.key === 'role' && (sortConfig.direction === 'asc' ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />)}
                                 </div>
                             </th>
-                            <th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider">WIW Calendar Feed</th>
                             <th className="px-6 py-3 text-right text-xs font-medium text-slate-500 uppercase tracking-wider">Actions</th>
                         </tr>
                     </thead>
                     <tbody className="bg-white divide-y divide-slate-200">
                         {sortedRoster.length === 0 && (
                             <tr>
-                                <td colSpan="4" className="px-6 py-12 text-center text-slate-400 italic">
-                                    Your roster is empty. Add employees to start scheduling.
+                                <td colSpan="3" className="px-6 py-12 text-center text-slate-400 italic">
+                                    Your roster is empty. Paste your Store Global Calendar link above and sync, or add employees manually.
                                 </td>
                             </tr>
                         )}
@@ -370,41 +377,35 @@ export const EmployeeManager = () => {
                                 <td className="px-6 py-4 whitespace-nowrap">
                                     {editingId === emp.id ? (
                                         <select
-                                            value={editForm.defaultRole}
+                                            value={editForm.defaultRole || ''}
                                             onChange={e => setEditForm({ ...editForm, defaultRole: e.target.value })}
                                             className="w-full h-9 px-2 rounded-md border border-slate-300 text-sm focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 outline-none"
                                         >
-                                            {roles.map(r => <option key={r} value={r}>{r}</option>)}
+                                            {availableRoles.map(r => <option key={r} value={r}>{r}</option>)}
                                         </select>
                                     ) : (
                                         <span
                                             style={{
-                                                backgroundColor: roleColors?.[emp.defaultRole] || '#e2e8f0',
+                                                backgroundColor: roleColors?.[emp.defaultRole] || '#94a3b8',
                                                 color: '#ffffff',
                                                 textShadow: '0 1px 2px rgba(0,0,0,0.2)'
                                             }}
                                             className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium"
                                         >
-                                            {emp.defaultRole}
+                                            {emp.defaultRole || 'Unassigned'}
                                         </span>
                                     )}
-                                </td>
-                                <td className="px-6 py-4 whitespace-nowrap">
-                                    <FeedCell
-                                        feedUrl={emp.feedUrl}
-                                        onSave={(url) => handleSaveFeed(emp.id, url)}
-                                    />
                                 </td>
                                 <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
                                     {editingId === emp.id ? (
                                         <div className="flex justify-end gap-2">
-                                            <button onClick={saveEdit} className="text-emerald-600 hover:text-emerald-900"><Save className="w-4 h-4" /></button>
-                                            <button onClick={() => setEditingId(null)} className="text-slate-400 hover:text-slate-600"><X className="w-4 h-4" /></button>
+                                            <button onClick={saveEdit} className="text-emerald-600 hover:text-emerald-900" title="Save"><Save className="w-4 h-4" /></button>
+                                            <button onClick={() => setEditingId(null)} className="text-slate-400 hover:text-slate-600" title="Cancel"><X className="w-4 h-4" /></button>
                                         </div>
                                     ) : (
                                         <div className="flex justify-end gap-3">
-                                            <button onClick={() => startEdit(emp)} className="text-slate-400 hover:text-indigo-600"><Edit2 className="w-4 h-4" /></button>
-                                            <button onClick={() => { if (confirm('Delete from roster?')) deleteFromRoster(emp.id); }} className="text-slate-400 hover:text-red-600"><Trash2 className="w-4 h-4" /></button>
+                                            <button onClick={() => startEdit(emp)} className="text-slate-400 hover:text-indigo-600" title="Edit"><Edit2 className="w-4 h-4" /></button>
+                                            <button onClick={() => { if (confirm('Delete from roster?')) deleteFromRoster(emp.id); }} className="text-slate-400 hover:text-red-600" title="Delete"><Trash2 className="w-4 h-4" /></button>
                                         </div>
                                     )}
                                 </td>

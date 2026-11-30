@@ -3,10 +3,11 @@ import { usePlanner } from '../../context/PlannerContext';
 import { Card } from '../ui/Card';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
-import { Trash2, Plus, Clock, Coffee, DollarSign } from 'lucide-react';
+import { Trash2, Plus, Coffee, DollarSign } from 'lucide-react';
+
+const numVal = (v) => (typeof v === 'number' && !Number.isNaN(v) ? v : '');
 
 export const BreakRuleConfig = () => {
-    // Edits go to the Parameters draft; they apply on Save (see the save bar).
     const { paramsView, editParams } = usePlanner();
     const rules = paramsView.rules;
     const editRules = (fn) => editParams(d => ({ ...d, rules: fn(d.rules) }));
@@ -38,6 +39,7 @@ export const BreakRuleConfig = () => {
                     <button
                         onClick={() => handleRemoveRule(index)}
                         className="absolute top-4 right-4 text-slate-400 hover:text-red-500 transition-colors"
+                        title="Delete break rule"
                     >
                         <Trash2 className="w-4 h-4" />
                     </button>
@@ -50,14 +52,16 @@ export const BreakRuleConfig = () => {
                                 <Input
                                     type="number"
                                     className="w-20"
-                                    value={rule.minHours}
+                                    min="0"
+                                    value={numVal(rule.minHours)}
                                     onChange={(e) => handleUpdateRule(index, 'minHours', parseFloat(e.target.value))}
                                 />
                                 <span className="text-slate-400">-</span>
                                 <Input
                                     type="number"
                                     className="w-20"
-                                    value={rule.maxHours}
+                                    min="0"
+                                    value={numVal(rule.maxHours)}
                                     onChange={(e) => handleUpdateRule(index, 'maxHours', parseFloat(e.target.value))}
                                 />
                                 <span className="text-sm font-medium text-slate-500">hours</span>
@@ -77,8 +81,9 @@ export const BreakRuleConfig = () => {
                                         <Input
                                             type="number"
                                             className="w-20"
-                                            value={rule.paidBreaks || 0}
-                                            onChange={(e) => handleUpdateRule(index, 'paidBreaks', parseInt(e.target.value))}
+                                            min="0"
+                                            value={numVal(rule.paidBreaks)}
+                                            onChange={(e) => handleUpdateRule(index, 'paidBreaks', parseInt(e.target.value, 10))}
                                         />
                                     </div>
                                     <div className="flex flex-col gap-1">
@@ -87,8 +92,9 @@ export const BreakRuleConfig = () => {
                                             <Input
                                                 type="number"
                                                 className="w-20"
-                                                value={rule.paidDuration || 15}
-                                                onChange={(e) => handleUpdateRule(index, 'paidDuration', parseInt(e.target.value))}
+                                                min="0"
+                                                value={numVal(rule.paidDuration)}
+                                                onChange={(e) => handleUpdateRule(index, 'paidDuration', parseInt(e.target.value, 10))}
                                             />
                                             <span className="text-xs text-slate-500">ea.</span>
                                         </div>
@@ -107,8 +113,9 @@ export const BreakRuleConfig = () => {
                                         <Input
                                             type="number"
                                             className="w-20"
-                                            value={rule.unpaidBreaks || 0}
-                                            onChange={(e) => handleUpdateRule(index, 'unpaidBreaks', parseInt(e.target.value))}
+                                            min="0"
+                                            value={numVal(rule.unpaidBreaks)}
+                                            onChange={(e) => handleUpdateRule(index, 'unpaidBreaks', parseInt(e.target.value, 10))}
                                         />
                                     </div>
                                     <div className="flex flex-col gap-1">
@@ -117,8 +124,9 @@ export const BreakRuleConfig = () => {
                                             <Input
                                                 type="number"
                                                 className="w-20"
-                                                value={rule.unpaidDuration || 30}
-                                                onChange={(e) => handleUpdateRule(index, 'unpaidDuration', parseInt(e.target.value))}
+                                                min="0"
+                                                value={numVal(rule.unpaidDuration)}
+                                                onChange={(e) => handleUpdateRule(index, 'unpaidDuration', parseInt(e.target.value, 10))}
                                             />
                                             <span className="text-xs text-slate-500">ea.</span>
                                         </div>

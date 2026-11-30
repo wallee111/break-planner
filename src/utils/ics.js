@@ -39,7 +39,7 @@ export const unescapeIcsText = (text) => {
  * Handles the forms When I Work emits:
  *   - UTC:        20261108T123000Z
  *   - Floating:   20261108T123000  (interpreted as local time)
- *   - All-day:   20261108  (VALUE=DATE, local midnight)
+ *   - All-day:    20261108  (VALUE=DATE, local midnight)
  * Timezone-aware values (TZID=...) are treated as floating/local — fine for
  * WIW feeds, which publish in UTC.
  */
@@ -66,19 +66,22 @@ const splitProperty = (line) => {
 /**
  * Parse an entire iCalendar document into:
  *   { calendarName, events: [{ uid, summary, description, location, start, end }] }
- * Multi-day all-day events and non-VEVENT components are ignored.
+ * Nested VALARM components are skipped so alarm descriptions never overwrite
+ * the parent VEVENT's description.
  */
 export const parseIcs = (text) => {
     const lines = unfoldIcsLines(text);
     const events = [];
     let calendarName = null;
     let current = null;
+    let inAlarm = false;
 
     for (const line of lines) {
         if (!line) continue;
 
         if (/^BEGIN:VEVENT$/i.test(line)) {
             current = { uid: null, summary: '', description: '', location: '', start: null, end: null };
+            inAlarm = false;
             continue;
         }
         if (/^END:VEVENT$/i.test(line)) {
@@ -86,8 +89,19 @@ export const parseIcs = (text) => {
                 events.push(current);
             }
             current = null;
+            inAlarm = false;
             continue;
         }
+        if (/^BEGIN:VALARM$/i.test(line)) {
+            inAlarm = true;
+            continue;
+        }
+        if (/^END:VALARM$/i.test(line)) {
+            inAlarm = false;
+            continue;
+        }
+        if (inAlarm) continue;
+
         if (current === null) {
             const prop = splitProperty(line);
             if (prop && prop.name === 'X-WR-CALNAME') {
@@ -127,14 +141,53 @@ export const parseIcs = (text) => {
 };
 
 /**
- * When I Work shift summaries look like:
- *   "Shift as Product Guide at Arc'teryx Toronto Store"
- * Returns the role ("Product Guide"), or null if the summary doesn't match.
+ * Parse a When I Work event SUMMARY into { employeeName, role, location }.
+ * Handles both store-wide global feeds and single-employee feeds:
+ *   - Global feed:   "Jane Doe (Shift as Floor Lead at Store Name)"
+ *   - Dash variant:  "Jane Doe - Shift as Product Guide at Store Name"
+ *   - Personal feed: "Shift as Product Guide at Store Name"
  */
-export const extractRoleFromSummary = (summary) => {
-    const m = /^Shift as (.+?) at /.exec(summary || '');
-    return m ? m[1].trim() : null;
+export const parseShiftSummary = (summary) => {
+    const text = String(summary || '').trim();
+    if (!text) return { employeeName: null, role: null, location: null };
+
+    // 1. Global store feed: "<Name> (Shift as <Role> at <Location>)"
+    let m = /^(.+?)\s*\(Shift as (.+?) at (.+?)\)\s*$/.exec(text);
+    if (m) {
+        return {
+            employeeName: m[1].trim(),
+            role: m[2].trim(),
+            location: m[3].trim()
+        };
+    }
+
+    // 2. Dash variant: "<Name> - Shift as <Role> at <Location>"
+    m = /^(.+?)\s*-\s*Shift as (.+?) at (.+?)\s*$/.exec(text);
+    if (m) {
+        return {
+            employeeName: m[1].trim(),
+            role: m[2].trim(),
+            location: m[3].trim()
+        };
+    }
+
+    // 3. Personal/unnamed feed: "Shift as <Role> at <Location>"
+    m = /^Shift as (.+?) at (.+?)\s*$/.exec(text);
+    if (m) {
+        return {
+            employeeName: null,
+            role: m[1].trim(),
+            location: m[2].trim()
+        };
+    }
+
+    return { employeeName: null, role: null, location: null };
 };
+
+/**
+ * Extract the role name from a When I Work shift summary, or null if not a shift.
+ */
+export const extractRoleFromSummary = (summary) => parseShiftSummary(summary).role;
 
 /** Formats a Date as local HH:mm (24h). */
 export const toLocalHHmm = (date, formatFn) => {

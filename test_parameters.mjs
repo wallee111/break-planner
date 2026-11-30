@@ -56,10 +56,17 @@ check('deleting a role that does not exist is a no-op', draftDeleteRole(fresh, '
 
 console.log('\n— applying role ops on Save —');
 const ops = draftDeleteRole(draftRenameRole(draftRenameRole(fresh, 'Manager', 'Store Manager'), 'Store Manager', 'GM'), 'Lead').roleOps;
-const emp = { id: 'a', name: 'Alex', roles: ['Manager'], default_role: 'Manager' };
+const emp = {
+    id: 'a',
+    name: 'Alex',
+    roles: ['Manager'],
+    default_role: 'Manager',
+    segments: [{ startTime: '09:00', endTime: '17:00', role: 'Manager' }]
+};
 const empOut = applyRoleOpsToEmployee(emp, ops);
 check('chained renames apply in order (Manager → Store Manager → GM)', empOut.roles[0] === 'GM' && empOut.default_role === 'GM', JSON.stringify(empOut));
-check('employee input is not mutated', emp.roles[0] === 'Manager');
+check('chained renames update shift segments too', empOut.segments[0].role === 'GM', JSON.stringify(empOut.segments));
+check('employee input is not mutated', emp.roles[0] === 'Manager' && emp.segments[0].role === 'Manager');
 const lead = applyRoleOpsToEmployee({ id: 'b', roles: ['Lead'], default_role: 'Lead' }, ops);
 check('deleted role is removed from an employee', lead.roles.length === 0 && lead.default_role === null);
 const rosterOut = applyRoleOpsToRosterItem({ id: 'r', name: 'Alex', defaultRole: 'Manager', default_role: 'Manager' }, ops);

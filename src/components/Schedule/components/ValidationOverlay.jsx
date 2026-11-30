@@ -5,7 +5,6 @@ import { SIDEBAR_WIDTH } from '../../../utils/constants';
 
 /**
  * Displays semi-transparent warning zones on the timeline where coverage issues exist.
- * Shows inline feedback so users can see problem areas at a glance.
  *   - red   = break conflict (breaks take coverage below a rule — fixable)
  *   - amber = staffing gap (too few people scheduled — from the shift schedule)
  */
@@ -14,7 +13,6 @@ const KIND_STYLES = {
   staffing: { zone: 'bg-amber-400/10 border-l-2 border-amber-300 border-dashed', badge: 'bg-amber-50 border-amber-200', icon: 'text-amber-500' }
 };
 
-// Group consecutive 15-minute slots of ONE kind into ranges
 const groupRanges = (errors) => {
   const sorted = errors
     .map(err => {
@@ -46,7 +44,6 @@ export const ValidationOverlay = ({
 }) => {
   const errorRanges = useMemo(() => {
     if (!validationErrors || validationErrors.length === 0) return [];
-    // Staffing first so break-conflict zones paint on top where they overlap
     return ['staffing', 'break'].flatMap(kind =>
       groupRanges(validationErrors.filter(e => (e.kind || 'break') === kind)).map(r => ({ ...r, kind }))
     );
@@ -66,16 +63,19 @@ export const ValidationOverlay = ({
         const left = (range.startMinutes - startMinutes) * pxPerMinute;
         const width = (range.endMinutes - range.startMinutes) * pxPerMinute;
         const style = KIND_STYLES[range.kind] || KIND_STYLES.break;
+        const tooltipText = range.errors.map(e => `${e.time}: ${e.message}`).join('\n');
 
         return (
           <div
             key={`${range.kind}-${range.startMinutes}`}
             className={`absolute top-0 bottom-0 ${style.zone}`}
             style={{ left, width }}
-            title={range.errors.map(e => `${e.time}: ${e.message}`).join('\n')}
           >
-            {/* Warning icon at top of zone */}
-            <div className="absolute top-1 left-1/2 -translate-x-1/2">
+            {/* Interactive badge so hovering reveals warning details without blocking timeline drags */}
+            <div
+              className="absolute top-1 left-1/2 -translate-x-1/2 pointer-events-auto cursor-help"
+              title={tooltipText}
+            >
               <div className={`rounded-full p-0.5 shadow-sm border ${style.badge}`}>
                 <AlertTriangle className={`w-2.5 h-2.5 ${style.icon}`} />
               </div>

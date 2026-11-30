@@ -1,30 +1,19 @@
 import React from 'react';
-import { addMinutes, differenceInMinutes, format, parse, roundToNearestMinutes } from 'date-fns';
-import { Trash2, Link, Unlink2 } from 'lucide-react';
+import { addMinutes, differenceInMinutes, format, parse } from 'date-fns';
+import { Link, Unlink2 } from 'lucide-react';
+import { roundToNearest15, toTimeMs, formatHHmm } from '../../../utils/time';
 
-const roundToNearest15 = (date) => roundToNearestMinutes(date, { nearestTo: 15, roundingMethod: 'round' });
-
-/**
- * Formats a duration in minutes to a human-readable string (e.g., "1h 30m")
- */
 const formatDuration = (minutes) => {
   if (minutes <= 0) return null;
   const h = Math.floor(minutes / 60);
   const r = minutes % 60;
-  let parts = [];
+  const parts = [];
   if (h > 0) parts.push(`${h}h`);
   if (r > 0) parts.push(`${r}m`);
   return parts.join(' ');
 };
 
-/**
- * Gets timestamp from a date or string
- */
-const getTime = (d) => {
-  if (d instanceof Date) return d.getTime();
-  if (typeof d === 'string') return parse(d, 'HH:mm', new Date()).getTime();
-  return 0;
-};
+const toDate = (v) => (v instanceof Date ? v : parse(v, 'HH:mm', new Date()));
 
 /**
  * Individual break block component with drag, merge, and unlink functionality.
@@ -49,24 +38,31 @@ export const BreakBlock = ({
   const isDragging = dragState?.type === 'MOVE_BREAK' && dragState.breakId === brk.id;
   const isHovering = hoveredBreakId === brk.id;
 
-  // Calculate visual position
+  const breakStartDate = toDate(brk.startTime);
+  const breakEndDate = toDate(brk.endTime);
+
+  // Calculate visual position (clamped to [shiftStart, shiftEnd - duration])
   let visualLeft;
   let displayTime = '';
+  let activeStart = breakStartDate;
 
   if (isDragging) {
     const dX = dragState.currentX - dragState.initialX;
     const rawTime = addMinutes(dragState.originalStartTime, dX / minWidth);
-    const snappedTime = roundToNearest15(rawTime);
+    let snappedTime = roundToNearest15(rawTime);
+    const latestStart = addMinutes(shiftEnd, -brk.duration);
+    if (snappedTime < shiftStart) snappedTime = shiftStart;
+    if (snappedTime > latestStart) snappedTime = latestStart;
+    activeStart = snappedTime;
     visualLeft = differenceInMinutes(snappedTime, shiftStart) * minWidth;
     displayTime = format(snappedTime, 'HH:mm');
   } else {
-    visualLeft = differenceInMinutes(brk.startTime, shiftStart) * minWidth;
-    displayTime = format(brk.startTime, 'HH:mm');
+    visualLeft = differenceInMinutes(breakStartDate, shiftStart) * minWidth;
+    displayTime = formatHHmm(breakStartDate);
   }
 
   const width = brk.duration * minWidth;
 
-  // Determine break color classes
   const getBreakClasses = () => {
     if (brk.type === 'merged') {
       return 'bg-indigo-50 border-2 border-dashed border-indigo-400 text-indigo-700 z-20';
@@ -74,43 +70,51 @@ export const BreakBlock = ({
     if (brk.type === 'paid') {
       return 'bg-indigo-100 border-indigo-200 text-indigo-700';
     }
-    // unpaid or meal
     return 'bg-orange-100 border-orange-200 text-orange-700';
   };
 
-  // Render gap measurements and merge button during drag
+  // Find immediately following break within 30 minutes for clickable Merge action
+  const mergeCandidate = (() => {
+    if (isDragging || (!isHovering && !isSelected) || !empSchedule?.breaks) return null;
+    const sortedOthers = [...empSchedule.breaks]
+      .filter(b => b.id !== brk.id)
+      .sort((a, b) => toTimeMs(a.startTime) - toTimeMs(b.startTime));
+    const myEndMs = breakEndDate.getTime();
+    const next = sortedOthers.find(b => toTimeMs(b.startTime) >= myEndMs - 5 * 60000);
+    if (!next) return null;
+    const gapMins = differenceInMinutes(toDate(next.startTime), breakEndDate);
+    if (gapMins <= 30 && gapMins >= -5) {
+      return { next, gapMins };
+    }
+    return null;
+  })();
+
+  // Render gap measurements during drag
   const renderDragOverlay = () => {
     if (!isDragging) return null;
 
-    const dX = dragState.currentX - dragState.initialX;
-    const snappedDeltaPx = Math.round(dX / (15 * minWidth)) * (15 * minWidth);
-    const deltaMins = snappedDeltaPx / minWidth;
-
-    const sTime = addMinutes(dragState.originalStartTime, deltaMins);
+    const sTime = activeStart;
     const sEnd = addMinutes(sTime, brk.duration);
 
-    // Find neighboring breaks
-    const sortedOthers = [...empSchedule.breaks]
+    const sortedOthers = [...(empSchedule?.breaks || [])]
       .filter(b => b.id !== brk.id)
-      .sort((a, b) => getTime(a.startTime) - getTime(b.startTime));
+      .sort((a, b) => toTimeMs(a.startTime) - toTimeMs(b.startTime));
 
     let pEnd = shiftStart;
     let nStart = shiftEnd;
-    let nextBreakObj = null;
 
     const currentStartMs = sTime.getTime();
     const currentEndMs = sEnd.getTime();
 
-    for (let other of sortedOthers) {
-      const oStart = other.startTime instanceof Date ? other.startTime : parse(other.startTime, 'HH:mm', new Date());
-      const oEnd = other.endTime instanceof Date ? other.endTime : parse(other.endTime, 'HH:mm', new Date());
+    for (const other of sortedOthers) {
+      const oStart = toDate(other.startTime);
+      const oEnd = toDate(other.endTime);
 
       if (oEnd.getTime() <= currentStartMs && oEnd.getTime() > pEnd.getTime()) {
         pEnd = oEnd;
       }
       if (oStart.getTime() >= currentEndMs && oStart.getTime() < nStart.getTime()) {
         nStart = oStart;
-        nextBreakObj = other;
       }
     }
 
@@ -119,54 +123,8 @@ export const BreakBlock = ({
     const lgTx = formatDuration(lGap);
     const rgTx = formatDuration(rGap);
 
-    // Check for merge opportunity
-    let linkButton = null;
-    if (nextBreakObj) {
-      const rbTime = nextBreakObj.startTime instanceof Date
-        ? nextBreakObj.startTime
-        : parse(nextBreakObj.startTime, 'HH:mm', new Date());
-      const lbEnd = sEnd;
-      const gapMins = differenceInMinutes(rbTime, lbEnd);
-
-      // Allow merge when breaks are close (within 30 minutes or slight overlap)
-      if (gapMins <= 30 && gapMins >= -5) {
-        const pxFromShiftStart = (differenceInMinutes(lbEnd, shiftStart) * minWidth) + (gapMins * minWidth) / 2;
-
-        linkButton = (
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onMerge(empId, brk, nextBreakObj);
-            }}
-            className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 z-50 bg-white border border-indigo-200 rounded-full p-1 shadow-sm hover:scale-110 hover:border-indigo-500 transition-all group/link"
-            style={{ left: pxFromShiftStart }}
-            title="Merge with next break"
-          >
-            <Link className="w-3 h-3 text-indigo-400 group-hover/link:text-indigo-600" />
-          </button>
-        );
-      }
-    }
-
     return (
       <>
-        {/* Merged type unlink button */}
-        {brk.type === 'merged' && (
-          <div className="absolute top-0 right-0 p-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                onUnlink(empId, brk.id);
-              }}
-              className="bg-white/90 p-1 rounded-full text-slate-500 hover:text-red-500 hover:bg-white shadow-sm"
-              title="Unlink merged breaks"
-            >
-              <Unlink2 className="w-3 h-3" />
-            </button>
-          </div>
-        )}
-
-        {/* Left gap measurement */}
         {lgTx && (
           <div
             className="absolute right-full top-0 bottom-0 flex items-center justify-center pointer-events-none"
@@ -179,7 +137,6 @@ export const BreakBlock = ({
           </div>
         )}
 
-        {/* Right gap measurement */}
         {rgTx && (
           <div
             className="absolute left-full top-0 bottom-0 flex items-center justify-center pointer-events-none"
@@ -191,24 +148,16 @@ export const BreakBlock = ({
             </span>
           </div>
         )}
-
-        {linkButton}
       </>
     );
   };
 
-  // Handle click to select (only if not starting a drag)
   const handleClick = (e) => {
     e.stopPropagation();
-    if (onSelect) {
-      onSelect();
-    }
+    if (onSelect) onSelect();
   };
 
-  // Selection ring classes
-  const selectionClasses = isSelected
-    ? 'ring-2 ring-indigo-500 ring-offset-1'
-    : '';
+  const selectionClasses = isSelected ? 'ring-2 ring-indigo-500 ring-offset-1' : '';
 
   return (
     <div
@@ -225,17 +174,35 @@ export const BreakBlock = ({
       }}
       title={`${brk.type} break${isSelected ? ' (Use ← → to move, Tab for next, Esc to deselect)' : ''}`}
     >
-      {/* Unlink button for merged breaks (non-dragging) */}
-      {isHovering && !isDragging && brk.type === 'merged' && (
+      {/* Unlink button for merged breaks */}
+      {(isHovering || isSelected) && !isDragging && brk.type === 'merged' && (
         <button
+          type="button"
+          onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => {
             e.stopPropagation();
             onUnlink(empId, brk.id);
           }}
           className="absolute -top-2 -right-2 bg-white text-slate-400 hover:text-red-500 rounded-full p-0.5 shadow-sm border border-slate-200 z-[60] flex items-center justify-center w-5 h-5"
-          title="Unlink Breaks"
+          title="Unlink merged breaks"
         >
-          <Trash2 className="w-3 h-3" />
+          <Unlink2 className="w-3 h-3" />
+        </button>
+      )}
+
+      {/* Merge button when another break is adjacent (≤30m away) */}
+      {mergeCandidate && (
+        <button
+          type="button"
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onMerge(empId, brk, mergeCandidate.next);
+          }}
+          className="absolute top-1/2 -translate-y-1/2 -right-3 z-[60] bg-white border border-indigo-200 rounded-full p-1 shadow-sm hover:scale-110 hover:border-indigo-500 transition-all text-indigo-500 hover:text-indigo-700"
+          title="Merge with next break"
+        >
+          <Link className="w-3 h-3" />
         </button>
       )}
 

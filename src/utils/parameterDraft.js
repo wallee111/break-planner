@@ -95,19 +95,31 @@ export const draftDeleteRole = (draft, role) => {
 
 // --- Applying role ops on Save ----------------------------------------------
 
-/** Apply the draft's role renames/deletes to a day-team employee. */
+/** Apply the draft's role renames/deletes to a day-team employee (including shift segments). */
 export const applyRoleOpsToEmployee = (emp, roleOps) => roleOps.reduce((e, op) => {
+    const updateSegments = (segments) => {
+        if (!Array.isArray(segments)) return segments;
+        return segments.map(seg => ({
+            ...seg,
+            role: op.type === 'rename'
+                ? (seg.role === op.from ? op.to : seg.role)
+                : (seg.role === op.role ? null : seg.role)
+        }));
+    };
+
     if (op.type === 'rename') {
         return {
             ...e,
             roles: (e.roles || []).map(r => r === op.from ? op.to : r),
-            default_role: e.default_role === op.from ? op.to : e.default_role
+            default_role: e.default_role === op.from ? op.to : e.default_role,
+            ...(e.segments !== undefined ? { segments: updateSegments(e.segments) } : {})
         };
     }
     return {
         ...e,
         roles: (e.roles || []).filter(r => r !== op.role),
-        default_role: e.default_role === op.role ? null : e.default_role
+        default_role: e.default_role === op.role ? null : e.default_role,
+        ...(e.segments !== undefined ? { segments: updateSegments(e.segments) } : {})
     };
 }, emp);
 

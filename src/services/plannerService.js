@@ -1,5 +1,13 @@
-
 import { supabase } from '../lib/supabase';
+
+// Detect a missing `segments` column (pre-migration_segments.sql) so the app
+// degrades gracefully instead of failing writes before the SQL migration runs.
+let segmentsColumnSupported = true;
+const isMissingSegmentsError = (error) => {
+    if (!error) return false;
+    const msg = `${error.message || ''} ${error.details || ''}`;
+    return (error.code === '42703' || error.code === 'PGRST204') && msg.includes('segments');
+};
 
 // --- Employees ---
 // Each employees row is one person on ONE day's team (plan_date). The same
@@ -29,22 +37,35 @@ export const createEmployee = async (employee) => {
         return null;
     }
 
-    // Map App (Camel) -> DB (Snake)
     const dbPayload = {
         name: employee.name,
-        roles: employee.roles, // Schema check: text[] is correct
+        roles: employee.roles,
         start_time: employee.startTime || employee.start_time || '09:00',
         end_time: employee.endTime || employee.end_time || '17:00',
         avatar_color: employee.avatarColor,
         plan_date: employee.planDate || null,
         user_id: user.id
     };
+    if (segmentsColumnSupported && employee.segments !== undefined) {
+        dbPayload.segments = employee.segments;
+    }
 
-    const { data, error } = await supabase
+    let { data, error } = await supabase
         .from('employees')
         .insert([dbPayload])
         .select()
         .single();
+
+    if (error && isMissingSegmentsError(error)) {
+        segmentsColumnSupported = false;
+        console.warn('employees.segments column not found — run migration_segments.sql to persist multi-segment shifts.');
+        delete dbPayload.segments;
+        ({ data, error } = await supabase
+            .from('employees')
+            .insert([dbPayload])
+            .select()
+            .single());
+    }
 
     if (error) {
         console.error('Error creating employee:', error);
@@ -54,20 +75,35 @@ export const createEmployee = async (employee) => {
 };
 
 export const updateEmployee = async (id, updates) => {
-    // Map App (Camel) -> DB (Snake) for partial updates
     const dbPayload = {};
     if (updates.name !== undefined) dbPayload.name = updates.name;
     if (updates.roles !== undefined) dbPayload.roles = updates.roles;
     if (updates.startTime !== undefined) dbPayload.start_time = updates.startTime;
     if (updates.endTime !== undefined) dbPayload.end_time = updates.endTime;
     if (updates.avatarColor !== undefined) dbPayload.avatar_color = updates.avatarColor;
+    if (segmentsColumnSupported && updates.segments !== undefined) dbPayload.segments = updates.segments;
 
-    const { data, error } = await supabase
+    if (Object.keys(dbPayload).length === 0) return null;
+
+    let { data, error } = await supabase
         .from('employees')
         .update(dbPayload)
         .eq('id', id)
         .select()
         .single();
+
+    if (error && isMissingSegmentsError(error)) {
+        segmentsColumnSupported = false;
+        console.warn('employees.segments column not found — run migration_segments.sql to persist multi-segment shifts.');
+        delete dbPayload.segments;
+        if (Object.keys(dbPayload).length === 0) return null;
+        ({ data, error } = await supabase
+            .from('employees')
+            .update(dbPayload)
+            .eq('id', id)
+            .select()
+            .single());
+    }
 
     if (error) {
         console.error('Error updating employee:', error);
@@ -112,9 +148,8 @@ export const addToRoster = async (employee) => {
         .from('roster')
         .insert([{
             name: employee.name,
-            default_role: employee.defaultRole || employee.default_role || 'Product Guide',
-            avatar_color: employee.avatarColor,
-            feed_url: employee.feedUrl || employee.feed_url || null,
+            default_role: employee.defaultRole || employee.default_role || 'Staff',
+            avatar_color: employee.avatarColor || null,
             user_id: user.id
         }])
         .select()
@@ -129,11 +164,11 @@ export const addToRoster = async (employee) => {
 
 export const updateRosterEmployee = async (id, updates) => {
     const dbUpdates = {};
-    if (updates.name) dbUpdates.name = updates.name;
-    if (updates.defaultRole) dbUpdates.default_role = updates.defaultRole;
-    if (updates.avatarColor) dbUpdates.avatar_color = updates.avatarColor;
-    // Explicit undefined check so clearing a value saves an empty string
-    if (updates.feedUrl !== undefined) dbUpdates.feed_url = updates.feedUrl || null;
+    if (updates.name !== undefined) dbUpdates.name = updates.name;
+    if (updates.defaultRole !== undefined) dbUpdates.default_role = updates.defaultRole;
+    if (updates.avatarColor !== undefined) dbUpdates.avatar_color = updates.avatarColor;
+
+    if (Object.keys(dbUpdates).length === 0) return null;
 
     const { data, error } = await supabase
         .from('roster')
@@ -163,15 +198,9 @@ export const deleteFromRoster = async (id) => {
 };
 
 // --- Schedules ---
-// One row per (user, date), updated in place. Before migration_plan_date.sql
-// every change inserted a new row; those older rows are left alone and the
-// newest (by updated_at) wins on load.
+// One row per (user, date), updated in place.
 
-// Row id per user+date, so each drag is a single UPDATE (no lookup).
 const scheduleRowIds = new Map();
-// Per-date write queue: saves run strictly in order, so a slow earlier save
-// can never overwrite a newer one, and the first save for a new date can't
-// race a second into inserting two rows.
 const saveQueues = new Map();
 
 const writeSchedule = async (userId, date, scheduleData) => {
@@ -273,7 +302,6 @@ export const updateSettings = async (updates) => {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) return null;
 
-    // Use upsert to handle both create and update
     const { data, error } = await supabase
         .from('settings')
         .upsert({

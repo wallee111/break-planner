@@ -1,10 +1,7 @@
 // Scheduler/validation regression tests.
 // Run: node test_validation.mjs
-//
-// Reproduces the "conflict warnings won't go away" report: a realistic team,
-// the default break + coverage rules, generate → validate.
 
-import { generateSchedule, validateSchedule } from './src/utils/scheduler.js';
+import { generateSchedule, validateSchedule, getTotalWorkedMinutes } from './src/utils/scheduler.js';
 import { INITIAL_RULES, INITIAL_COVERAGE_RULES } from './src/utils/initialData.js';
 
 let passed = 0;
@@ -24,7 +21,7 @@ const byKind = (warnings, kind) => warnings.filter(w => w.kind === kind);
 const fmt = (ws) => ws.map(w => `${w.time} ${w.message}`).join(' | ');
 
 console.log('\n— generator honours coverage rules —');
-const blind = generateSchedule(team, INITIAL_RULES); // old call: no coverage rules
+const blind = generateSchedule(team, INITIAL_RULES);
 const aware = generateSchedule(team, INITIAL_RULES, INITIAL_COVERAGE_RULES);
 const blindWarnings = validateSchedule(blind, team, INITIAL_COVERAGE_RULES);
 const awareWarnings = validateSchedule(aware, team, INITIAL_COVERAGE_RULES);
@@ -56,8 +53,74 @@ const fullSched = generateSchedule(fullTeam, INITIAL_RULES, INITIAL_COVERAGE_RUL
 const fullWarnings = validateSchedule(fullSched, fullTeam, INITIAL_COVERAGE_RULES);
 check('two managers + two guides → zero warnings', fullWarnings.length === 0, fmt(fullWarnings));
 
+console.log('\n— modern multi-role coverage rules (roles[] + operator) —');
+const modernRules = [
+    { type: 'min_staff', roles: ['Floor Lead'], operator: 'OR', count: 1 },
+    { type: 'min_staff', roles: ['Product Guide', 'Floor Lead'], operator: 'OR', count: 2 }
+];
+const modernTeam = [
+    { id: 'fl1', name: 'FL1', roles: ['Floor Lead'], startTime: '09:00', endTime: '17:00' },
+    { id: 'fl2', name: 'FL2', roles: ['Floor Lead'], startTime: '09:00', endTime: '17:00' },
+    { id: 'pg1', name: 'PG1', roles: ['Product Guide'], startTime: '09:00', endTime: '17:00' },
+    { id: 'pg2', name: 'PG2', roles: ['Product Guide'], startTime: '09:00', endTime: '17:00' }
+];
+const modernSched = generateSchedule(modernTeam, INITIAL_RULES, modernRules);
+const modernWarnings = validateSchedule(modernSched, modernTeam, modernRules);
+check('generator honours modern roles[] rules with zero conflicts', modernWarnings.length === 0, fmt(modernWarnings));
+
+console.log('\n— multi-segment shifts (role switches & off-duty gaps) —');
+const segmentedTeam = [
+    {
+        id: 't1',
+        name: 'Tamera',
+        roles: ['Admin', 'Floor Lead'],
+        startTime: '09:00',
+        endTime: '17:30',
+        segments: [
+            { startTime: '09:00', endTime: '13:00', role: 'Admin' },
+            { startTime: '13:00', endTime: '17:00', role: 'Floor Lead' },
+            { startTime: '17:00', endTime: '17:30', role: 'Admin' }
+        ]
+    },
+    {
+        id: 'c1',
+        name: 'Criso',
+        roles: ['Initiatives', 'Product Guide', 'Floor Lead'],
+        startTime: '08:30',
+        endTime: '19:30',
+        segments: [
+            { startTime: '08:30', endTime: '09:30', role: 'Initiatives' },
+            { startTime: '12:00', endTime: '16:00', role: 'Product Guide' },
+            { startTime: '16:00', endTime: '19:30', role: 'Floor Lead' }
+        ]
+    }
+];
+check('contiguous multi-segment worked minutes = 8.5h (510m)', getTotalWorkedMinutes(segmentedTeam[0]) === 510);
+check('split shift excludes off-duty gap (1h + 7.5h = 510m, not 11h)', getTotalWorkedMinutes(segmentedTeam[1]) === 510);
+
+const segSched = generateSchedule(segmentedTeam, INITIAL_RULES, [
+    { type: 'min_staff', roles: ['Floor Lead'], operator: 'OR', count: 1 }
+]);
+const tameraBreaks = segSched.find(s => s.employeeId === 't1')?.breaks || [];
+const crisoBreaks = segSched.find(s => s.employeeId === 'c1')?.breaks || [];
+check('Tamera gets full 8.5h break entitlement (3 breaks, not per-segment)', tameraBreaks.length === 3, `got ${tameraBreaks.length}`);
+check('Criso gets full 8.5h break entitlement (3 breaks)', crisoBreaks.length === 3, `got ${crisoBreaks.length}`);
+check('Criso breaks never placed in 09:30–12:00 off-duty gap',
+    crisoBreaks.every(b => {
+        const mins = b.startTime.getHours() * 60 + b.startTime.getMinutes();
+        const endMins = b.endTime.getHours() * 60 + b.endTime.getMinutes();
+        return (mins >= 8 * 60 + 30 && endMins <= 9 * 60 + 30) || (mins >= 12 * 60 && endMins <= 19 * 60 + 30);
+    }),
+    JSON.stringify(crisoBreaks.map(b => `${b.startTime.getHours()}:${b.startTime.getMinutes()}`)));
+
+const segWarnings = validateSchedule(segSched, segmentedTeam, [
+    { type: 'min_staff', roles: ['Floor Lead'], operator: 'OR', count: 1 }
+]);
+check('Admin segment (09:00–13:00) does NOT count as Floor Lead coverage',
+    segWarnings.some(w => w.time === '10:00' && w.kind === 'staffing' && w.message.includes('[Floor Lead]')),
+    fmt(segWarnings.slice(0, 5)));
+
 console.log('\n— validation counts string break times (merged / restored breaks) —');
-// One guide covering alone with a manager: a guide break must register
 const pair = [
     { id: 'm', name: 'M', roles: ['Manager'], startTime: '09:00', endTime: '17:00' },
     { id: 'g', name: 'G', roles: ['Product Guide'], startTime: '09:00', endTime: '17:00' }

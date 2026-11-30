@@ -12,11 +12,9 @@
 // Pure functions, no framework imports — testable in Node (test_schedule_restore.mjs).
 // ============================================================================
 
-const pad = (n) => String(n).padStart(2, '0');
+import { toLocalDateKey } from './time.js';
 
-/** Local YYYY-MM-DD for a Date (NOT toISOString, which is UTC). */
-export const toLocalDateKey = (date = new Date()) =>
-    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+export { toLocalDateKey };
 
 /**
  * Convert a stored break time (Date | ISO string | 'HH:mm') to a Date on
