@@ -3,7 +3,7 @@
  */
 
 // Layout constants
-export const SIDEBAR_WIDTH = 192; // w-48 = 12rem = 192px
+export const SIDEBAR_WIDTH = 168; // 10.5rem = 168px
 
 // Default timeline view range (auto-expands if shifts start earlier or end later)
 export const DEFAULT_VIEW_RANGE = { start: 8, end: 20 };

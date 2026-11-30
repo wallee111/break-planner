@@ -13,10 +13,10 @@ export const TimelineHeader = ({
   onToggleSort
 }) => {
   return (
-    <div className="h-10 border-b border-slate-100 flex sticky left-0 w-full bg-slate-50/50">
+    <div className="h-10 border-b border-slate-100 flex sticky left-0 w-full bg-slate-50/50 rounded-t-xl overflow-hidden">
       {/* Sidebar Header */}
       <div
-        className="shrink-0 sticky left-0 bg-white z-10 border-r border-slate-100 flex items-center justify-between px-4 font-semibold text-slate-500 text-sm"
+        className="shrink-0 sticky left-0 bg-white z-10 border-r border-slate-100 flex items-center justify-between px-3 font-semibold text-slate-500 text-xs uppercase tracking-wider"
         style={{ width: SIDEBAR_WIDTH }}
       >
         <span>Team Member</span>
@@ -32,16 +32,21 @@ export const TimelineHeader = ({
       </div>
 
       {/* Hour Labels */}
-      <div className="relative flex-1 h-full">
-        {hours.map(h => (
-          <div
-            key={h}
-            className="absolute top-0 bottom-0 border-l border-slate-100 text-xs text-slate-400 pl-1 pt-2 font-medium"
-            style={{ left: (h - startHour) * hourWidth }}
-          >
-            {h % 24}:00
-          </div>
-        ))}
+      <div className="relative flex-1 min-w-0 h-full overflow-hidden">
+        {hours.map((h, idx) => {
+          const isLast = idx === hours.length - 1;
+          return (
+            <div
+              key={h}
+              className={`absolute top-0 bottom-0 text-[11px] text-slate-400 pt-2.5 font-medium whitespace-nowrap ${
+                isLast ? 'right-0 pr-1.5 text-right' : 'border-l border-slate-100 pl-1'
+              }`}
+              style={isLast ? undefined : { left: (h - startHour) * hourWidth }}
+            >
+              {h % 24}:00
+            </div>
+          );
+        })}
       </div>
     </div>
   );

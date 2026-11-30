@@ -10,6 +10,7 @@ import { Button } from '../ui/Button';
 import { LaborChart } from './LaborChart';
 import { SIDEBAR_WIDTH, DRAG_TYPES } from '../../utils/constants';
 import {
+  BreakTimelineList,
   Crosshair,
   CurrentTimeIndicator,
   BreakGuideLine,
@@ -163,9 +164,9 @@ export const TimelineView = ({ onNavigate }) => {
     return (h - startHour) * hourWidth;
   }, [startHour, hourWidth]);
 
-  // Live current-time indicator timer
+  // Live current-time indicator & break queue progress timer
   useEffect(() => {
-    const timer = setInterval(() => setCurrentTime(new Date()), 60000);
+    const timer = setInterval(() => setCurrentTime(new Date()), 30000);
     return () => clearInterval(timer);
   }, []);
 
@@ -175,7 +176,7 @@ export const TimelineView = ({ onNavigate }) => {
 
     const updateWidth = () => {
       if (containerRef.current) {
-        setContainerWidth(containerRef.current.offsetWidth);
+        setContainerWidth(containerRef.current.clientWidth);
       }
     };
 
@@ -701,7 +702,7 @@ export const TimelineView = ({ onNavigate }) => {
   }, [isLoading, isDayLoading, isSyncing, loadedDate, hasFeeds, employees.length, planDate, todayKey, handleSyncWhenIWork]);
 
   return (
-    <div className="space-y-6 select-none" ref={containerRef}>
+    <div className="space-y-6 select-none">
       {syncStatus && (
         <div
           className="fixed top-4 right-4 z-50 toast-in"
@@ -729,7 +730,7 @@ export const TimelineView = ({ onNavigate }) => {
       )}
 
       {/* Header Controls */}
-      <div className="flex flex-col md:flex-row md:items-center gap-3 bg-white p-4 rounded-xl shadow-sm border border-slate-200">
+      <div className="flex flex-wrap items-center gap-3 bg-white p-3.5 rounded-xl shadow-sm border border-slate-200">
         <div className="flex gap-2 items-center shrink-0">
           <div className="flex items-center h-9 w-56 rounded-lg border border-slate-200 bg-slate-50 overflow-hidden">
             <button
@@ -805,12 +806,14 @@ export const TimelineView = ({ onNavigate }) => {
         </div>
       </div>
 
-      {/* Main Schedule Area */}
-      <div
-        className="bg-white rounded-xl shadow-sm border border-slate-200 relative"
-        onMouseMove={handleContainerMouseMove}
-        onMouseLeave={handleContainerMouseLeave}
-      >
+      {/* Main Schedule Area + Chronological Break Queue */}
+      <div className="flex flex-col lg:flex-row gap-4 items-start">
+        <div
+          ref={containerRef}
+          className="flex-1 min-w-0 w-full bg-white rounded-xl shadow-sm border border-slate-200 relative"
+          onMouseMove={handleContainerMouseMove}
+          onMouseLeave={handleContainerMouseLeave}
+        >
         <Crosshair lineRef={crosshairRef} />
 
         {isToday && (
@@ -954,9 +957,9 @@ export const TimelineView = ({ onNavigate }) => {
               Labor Coverage
             </div>
             <div className="w-full">
-              <div className="flex">
+              <div className="flex overflow-hidden">
                 <div className="shrink-0 bg-white border-r border-slate-100" style={{ width: SIDEBAR_WIDTH }} />
-                <div className="flex-1">
+                <div className="flex-1 min-w-0 overflow-hidden">
                   <LaborChart
                     employees={employees}
                     schedule={schedule}
@@ -971,6 +974,23 @@ export const TimelineView = ({ onNavigate }) => {
             </div>
           </div>
         )}
+        </div>
+
+        {/* Right Column: Chronological Break Queue with live time progress bar */}
+        <div className="w-full lg:w-64 xl:w-72 shrink-0 lg:sticky lg:top-6">
+          <BreakTimelineList
+            schedule={schedule}
+            employees={employees}
+            currentTime={currentTime}
+            planDate={planDate}
+            todayKey={todayKey}
+            hoveredBreakId={hoveredBreakId}
+            selectedBreak={selectedBreak}
+            onHoverBreak={setHoveredBreakId}
+            onLeaveBreak={() => setHoveredBreakId(null)}
+            onSelectBreak={setSelectedBreak}
+          />
+        </div>
       </div>
 
       {/* Validation Errors & Activity Log */}

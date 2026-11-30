@@ -205,11 +205,11 @@ export const TimelineRow = ({
 
       {/* Timeline Interactive Area */}
       <div
-        className="relative flex-1 h-full cursor-crosshair"
+        className="relative flex-1 min-w-0 h-full cursor-crosshair"
         onMouseDown={(e) => onCreateMouseDown(e, emp.id, empSchedule)}
       >
         {/* Grid Lines */}
-        {hours.map(h => (
+        {hours.slice(0, -1).map(h => (
           <div
             key={h}
             className="absolute top-0 bottom-0 border-l border-slate-100 pointer-events-none"

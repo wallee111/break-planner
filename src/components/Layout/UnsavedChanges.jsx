@@ -10,7 +10,7 @@ import { cn } from '../../utils/cn';
 export const UnsavedChangesBar = ({ visible, error, blocked, saving, onSave, onDiscard }) => (
     <div
         className={cn(
-            'fixed bottom-0 right-0 left-0 md:left-64 z-40 flex justify-center px-4 pb-6 pointer-events-none',
+            'fixed bottom-0 right-0 left-0 md:left-52 z-40 flex justify-center px-4 pb-6 pointer-events-none',
             'transition-transform duration-300 ease-out motion-reduce:transition-none',
             visible ? 'translate-y-0' : 'translate-y-[calc(100%+1.5rem)]'
         )}

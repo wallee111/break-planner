@@ -82,14 +82,14 @@ export const MainLayout = ({ children }) => {
     return (
         <div className="min-h-screen bg-slate-50 flex">
             {/* Sidebar */}
-            <aside className="w-64 bg-white border-r border-slate-200 fixed h-full z-10 hidden md:block">
-                <div className="p-6 border-b border-slate-100">
-                    <div className="flex items-center gap-3 text-indigo-600">
-                        <BarChart2 className="w-8 h-8" />
+            <aside className="w-52 bg-white border-r border-slate-200 fixed h-full z-10 hidden md:block">
+                <div className="p-5 border-b border-slate-100">
+                    <div className="flex items-center gap-2.5 text-indigo-600">
+                        <BarChart2 className="w-7 h-7" />
                         <span className="font-bold text-xl tracking-tight">BreakPlan</span>
                     </div>
                 </div>
-                <nav className="p-4 space-y-1">
+                <nav className="p-3 space-y-1">
                     {navItems.map((item) => {
                         const Icon = item.icon;
                         const isActive = activeTab === item.id;
@@ -116,13 +116,15 @@ export const MainLayout = ({ children }) => {
             </aside>
 
             {/* Main Content (extra bottom padding while the save bar is up so it never covers the last card) */}
-            <main className={cn('flex-1 md:ml-64 p-8 transition-[padding] duration-300', showBar && 'pb-32')}>
-                <div className="max-w-5xl mx-auto space-y-8">
-                    <header className="mb-8">
-                        <h1 className="text-3xl font-bold text-slate-900">
+            <main className={cn('flex-1 min-w-0 overflow-x-clip md:ml-52 p-4 lg:p-6 transition-[padding] duration-300', showBar && 'pb-32')}>
+                <div className={cn('mx-auto', activeTab === 'schedule' ? 'w-full space-y-4' : 'max-w-5xl space-y-8')}>
+                    <header className={activeTab === 'schedule' ? 'mb-2' : 'mb-8'}>
+                        <h1 className="text-2xl lg:text-3xl font-bold text-slate-900">
                             {navItems.find(t => t.id === activeTab)?.label}
                         </h1>
-                        <p className="text-slate-500 mt-2">Manage your team and generate optimized schedules.</p>
+                        {activeTab !== 'schedule' && (
+                            <p className="text-slate-500 mt-2">Manage your team and generate optimized schedules.</p>
+                        )}
                     </header>
 
                     {children(activeTab, requestTab)}
