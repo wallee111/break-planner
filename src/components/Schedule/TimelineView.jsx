@@ -156,6 +156,23 @@ export const TimelineView = ({ onNavigate }) => {
     [roster, employees]
   );
 
+  // Only the roles actively scheduled on the current day (for the legend bar)
+  const scheduledRoles = useMemo(() => {
+    const set = new Set();
+    for (const emp of employees) {
+      if (Array.isArray(emp.segments) && emp.segments.length > 0) {
+        for (const seg of emp.segments) {
+          if (seg.role) set.add(seg.role);
+        }
+      } else {
+        for (const role of emp.roles || []) {
+          if (role) set.add(role);
+        }
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [employees]);
+
   const getLeftPos = useCallback((timeStr) => {
     const date = typeof timeStr === 'string' ? parse(timeStr, 'HH:mm', new Date()) : timeStr;
     const hrs = date.getHours() + date.getMinutes() / 60;
@@ -949,6 +966,24 @@ export const TimelineView = ({ onNavigate }) => {
             </div>
           )}
         </div>
+
+        {/* Role Legend (only roles scheduled on this day) */}
+        {scheduledRoles.length > 0 && (
+          <div className="border-t border-slate-100 px-4 py-2.5 bg-white flex flex-wrap items-center gap-x-4 gap-y-1.5">
+            <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+              Roles
+            </span>
+            {scheduledRoles.map(role => (
+              <div key={role} className="flex items-center gap-1.5 text-xs text-slate-700 font-medium">
+                <span
+                  className="w-3 h-3 rounded-sm shrink-0 border border-black/10"
+                  style={{ backgroundColor: roleColors?.[role] || '#94a3b8' }}
+                />
+                <span>{role}</span>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* Labor Chart Section */}
         {schedule.length > 0 && (

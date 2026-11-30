@@ -6,21 +6,6 @@ import { SIDEBAR_WIDTH } from '../../../utils/constants';
 import { parseShiftRange, formatHHmm } from '../../../utils/time';
 import { getEmployeeSegments, getTotalWorkedMinutes } from '../../../utils/scheduler';
 
-const hexToRgba = (hex, alpha) => {
-  if (!hex) return `rgba(99, 102, 241, ${alpha})`;
-  let r = 0, g = 0, b = 0;
-  if (hex.length === 4) {
-    r = parseInt(hex[1] + hex[1], 16);
-    g = parseInt(hex[2] + hex[2], 16);
-    b = parseInt(hex[3] + hex[3], 16);
-  } else if (hex.length === 7) {
-    r = parseInt(hex.substring(1, 3), 16);
-    g = parseInt(hex.substring(3, 5), 16);
-    b = parseInt(hex.substring(5, 7), 16);
-  }
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-};
-
 /**
  * Single employee row in the timeline view.
  * Renders multi-segment role-switching shifts as color-coded blocks within the
@@ -157,36 +142,17 @@ export const TimelineRow = ({
               </div>
             )}
 
-            {/* Role badges and worked duration */}
-            <div className="flex flex-wrap items-center gap-1 mt-1">
-              {(emp.roles || []).slice(0, 2).map((role, i) => (
-                <span
-                  key={i}
-                  style={{
-                    backgroundColor: hexToRgba(roleColors?.[role] || '#6366f1', 0.15),
-                    color: roleColors?.[role] || '#6366f1',
-                    border: `1px solid ${hexToRgba(roleColors?.[role] || '#6366f1', 0.2)}`
-                  }}
-                  className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium leading-tight truncate max-w-[96px]"
-                  title={role}
-                >
-                  {role}
+            {/* Shift time and worked duration */}
+            {hasShift && (
+              <div className="flex items-center gap-1.5 mt-1">
+                <span className="text-[11px] font-mono text-slate-400">
+                  {emp.startTime}–{emp.endTime}
                 </span>
-              ))}
-              {(emp.roles || []).length > 2 && (
-                <span
-                  className="text-[10px] text-slate-500 bg-slate-100 px-1 py-0.5 rounded"
-                  title={emp.roles.join(', ')}
-                >
-                  +{emp.roles.length - 2}
-                </span>
-              )}
-              {hasShift && (
                 <span className="text-[10px] font-semibold text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded">
                   {durationHrs}h
                 </span>
-              )}
-            </div>
+              </div>
+            )}
           </div>
 
           {/* Remove button */}
