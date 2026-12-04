@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import { createScheduleSyncStore } from '../utils/scheduleSync';
 
 // Detect a missing `segments` column (pre-migration_segments.sql) so the app
 // degrades gracefully instead of failing writes before the SQL migration runs.
@@ -198,83 +199,43 @@ export const deleteFromRoster = async (id) => {
 };
 
 // --- Schedules ---
-// One row per (user, date), updated in place.
+// One row per (user, date), updated in place with optimistic concurrency on updated_at.
 
-const scheduleRowIds = new Map();
-const saveQueues = new Map();
+const scheduleSyncStore = createScheduleSyncStore();
 
-const writeSchedule = async (userId, date, scheduleData) => {
-    const key = `${userId}:${date}`;
-    const now = new Date().toISOString();
-    let id = scheduleRowIds.get(key);
-
-    if (!id) {
-        const { data: existing, error: findError } = await supabase
-            .from('schedules')
-            .select('id')
-            .eq('date', date)
-            .order('updated_at', { ascending: false })
-            .limit(1)
-            .maybeSingle();
-        if (findError) console.error('Error finding schedule row:', findError);
-        id = existing?.id;
-    }
-
-    if (id) {
-        const { data, error } = await supabase
-            .from('schedules')
-            .update({ schedule_data: scheduleData, updated_at: now })
-            .eq('id', id)
-            .select('id')
-            .maybeSingle();
-        if (!error && data) {
-            scheduleRowIds.set(key, id);
-            return data;
-        }
-        if (error) console.error('Error updating schedule:', error);
-        scheduleRowIds.delete(key); // row vanished — fall through to insert
-    }
-
-    const { data, error } = await supabase
-        .from('schedules')
-        .insert([{ date, schedule_data: scheduleData, user_id: userId, updated_at: now }])
-        .select('id')
-        .single();
-    if (error) {
-        console.error('Error saving schedule:', error);
-        return null;
-    }
-    scheduleRowIds.set(key, data.id);
-    return data;
+export const clearScheduleCache = () => {
+    scheduleSyncStore.clear();
 };
 
-export const saveSchedule = async (date, scheduleData) => {
+export const saveSchedule = async (date, scheduleData, options = {}) => {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) return null;
-
-    const key = `${user.id}:${date}`;
-    const prev = saveQueues.get(key) || Promise.resolve();
-    const next = prev.catch(() => {}).then(() => writeSchedule(user.id, date, scheduleData));
-    saveQueues.set(key, next);
-    return next;
+    return scheduleSyncStore.save(supabase, user.id, date, scheduleData, options);
 };
 
 /**
  * The saved break plan for one date, or null if none exists.
- * Returns the raw schedule_data array.
+ * Returns the raw schedule_data array and records the row's updated_at
+ * so subsequent saves can detect concurrent edits from another device.
  */
 export const fetchScheduleForDate = async (date) => {
-    const { data, error } = await supabase
-        .from('schedules')
-        .select('id, schedule_data')
-        .eq('date', date)
-        .order('updated_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
+    const [{ data: { user } }, { data, error }] = await Promise.all([
+        supabase.auth.getUser(),
+        supabase
+            .from('schedules')
+            .select('id, schedule_data, updated_at')
+            .eq('date', date)
+            .order('updated_at', { ascending: false })
+            .limit(1)
+            .maybeSingle()
+    ]);
 
     if (error) {
         console.error('Error fetching schedule:', error);
         return null;
+    }
+    if (user) {
+        scheduleSyncStore.recordFetch(user.id, date, data || null);
     }
     return data ? data.schedule_data : null;
 };

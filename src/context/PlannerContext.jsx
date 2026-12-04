@@ -92,8 +92,16 @@ export const PlannerProvider = ({ children }) => {
     const [activityLog, setActivityLog] = useState([]);
     const [isLoading, setIsLoading] = useState(true);
     const [isDayLoading, setIsDayLoading] = useState(false);
+    const [isRefreshing, setIsRefreshing] = useState(false);
     const [loadedDate, setLoadedDate] = useState(null);
+    const [scheduleConflict, setScheduleConflict] = useState(null);
     const dayLoadSeq = useRef(0);
+    const lastRefreshAtRef = useRef(0);
+    const inFlightSavesRef = useRef(0);
+    const scheduleConflictRef = useRef(null);
+    const paramsDirtyRef = useRef(false);
+
+    useEffect(() => { scheduleConflictRef.current = scheduleConflict; }, [scheduleConflict]);
 
     // Coverage validation — DERIVED from current state, never stored.
     const validationErrors = useMemo(
@@ -120,6 +128,8 @@ export const PlannerProvider = ({ children }) => {
         const loadData = async () => {
             if (!user) {
                 clearFeedCache();
+                api.clearScheduleCache();
+                setScheduleConflict(null);
                 setEmployees(INITIAL_EMPLOYEES);
                 setIsLoading(false);
                 return;
@@ -156,42 +166,150 @@ export const PlannerProvider = ({ children }) => {
         loadData();
     }, [user, authLoading, addToLog]);
 
+    const applySettingsRow = useCallback((dbSettings) => {
+        if (!dbSettings) return;
+        if (Array.isArray(dbSettings.break_rules)) setRules(dbSettings.break_rules);
+        if (Array.isArray(dbSettings.coverage_rules)) setCoverageRules(dbSettings.coverage_rules);
+        if (dbSettings.view_range) setViewRange(dbSettings.view_range);
+        if (dbSettings.role_colors && Object.keys(dbSettings.role_colors).length > 0) {
+            setRoleColors(dbSettings.role_colors);
+        }
+        if (dbSettings.store_feed_url !== undefined) {
+            setStoreFeedUrl(dbSettings.store_feed_url || '');
+        }
+    }, []);
+
     // --- Day loading: the selected date's team + saved break plan ---
+    const loadDayData = useCallback(async (targetDate, { silent = false, includeShared = false } = {}) => {
+        const seq = ++dayLoadSeq.current;
+        if (silent) {
+            setIsRefreshing(true);
+        } else {
+            setIsDayLoading(true);
+            setIsRefreshing(true);
+        }
+        try {
+            const requests = [
+                api.fetchEmployees(targetDate),
+                api.fetchScheduleForDate(targetDate)
+            ];
+            if (includeShared) {
+                requests.push(api.fetchRoster(), api.fetchSettings());
+            }
+
+            const [dbEmployees, dbSchedule, dbRoster, dbSettings] = await Promise.all(requests);
+            if (seq !== dayLoadSeq.current) return false;
+
+            setEmployees((dbEmployees || []).map(normalizeEmployee).sort(sortEmployeesByTime));
+            setSchedule(dbSchedule ? reviveSchedule(dbSchedule) : []);
+            setLoadedDate(targetDate);
+            lastRefreshAtRef.current = Date.now();
+
+            if (includeShared) {
+                setRoster(dbRoster?.length > 0 ? dbRoster.map(normalizeRosterItem) : []);
+                if (!paramsDirtyRef.current) {
+                    applySettingsRow(dbSettings);
+                }
+            }
+            return true;
+        } catch (err) {
+            if (seq !== dayLoadSeq.current) return false;
+            console.error('Day load failed:', err);
+            if (!silent) {
+                addToLog(`Failed to load the schedule for ${targetDate}`, 'error');
+            }
+            return false;
+        } finally {
+            if (seq === dayLoadSeq.current) {
+                if (!silent) setIsDayLoading(false);
+                setIsRefreshing(false);
+            }
+        }
+    }, [addToLog, applySettingsRow]);
+
+    useEffect(() => {
+        if (authLoading || !user) return;
+        setScheduleConflict(null);
+        loadDayData(planDate, { silent: false, includeShared: false });
+    }, [user, authLoading, planDate, loadDayData]);
+
+    const refreshCurrentDay = useCallback(async ({ silent = false } = {}) => {
+        if (authLoading || !user) return false;
+        if (silent) {
+            if (scheduleConflictRef.current || inFlightSavesRef.current > 0) return false;
+            if (Date.now() - lastRefreshAtRef.current < 5000) return false;
+        } else {
+            setScheduleConflict(null);
+        }
+        return loadDayData(planDate, { silent, includeShared: true });
+    }, [authLoading, user, planDate, loadDayData]);
+
+    // Refresh when the browser tab returns to the foreground so another device's edits appear
     useEffect(() => {
         if (authLoading || !user) return;
 
-        const seq = ++dayLoadSeq.current;
-        const loadDay = async () => {
-            setIsDayLoading(true);
-            try {
-                const [dbEmployees, dbSchedule] = await Promise.all([
-                    api.fetchEmployees(planDate),
-                    api.fetchScheduleForDate(planDate)
-                ]);
-                if (seq !== dayLoadSeq.current) return;
-
-                setEmployees((dbEmployees || []).map(normalizeEmployee).sort(sortEmployeesByTime));
-                setSchedule(dbSchedule ? reviveSchedule(dbSchedule) : []);
-                setLoadedDate(planDate);
-            } catch (err) {
-                if (seq !== dayLoadSeq.current) return;
-                console.error('Day load failed:', err);
-                addToLog(`Failed to load the schedule for ${planDate}`, 'error');
-            } finally {
-                if (seq === dayLoadSeq.current) setIsDayLoading(false);
+        const handleVisible = () => {
+            if (document.visibilityState === 'visible') {
+                refreshCurrentDay({ silent: true });
             }
         };
+        const handleFocus = () => {
+            refreshCurrentDay({ silent: true });
+        };
 
-        loadDay();
-    }, [user, authLoading, planDate, addToLog]);
+        document.addEventListener('visibilitychange', handleVisible);
+        window.addEventListener('focus', handleFocus);
+        return () => {
+            document.removeEventListener('visibilitychange', handleVisible);
+            window.removeEventListener('focus', handleFocus);
+        };
+    }, [authLoading, user, refreshCurrentDay]);
 
     // --- Actions: Schedule ---
+
+    const persistSchedule = useCallback(async (targetDate, nextSchedule, options = {}) => {
+        inFlightSavesRef.current += 1;
+        try {
+            const result = await api.saveSchedule(targetDate, nextSchedule, options);
+            if (result?.status === 'conflict') {
+                setScheduleConflict({
+                    date: targetDate,
+                    localSchedule: nextSchedule,
+                    remoteUpdatedAt: result.latest?.updatedAt ?? null
+                });
+                addToLog('Schedule was updated on another device — choose to load latest or keep your version', 'warning');
+            } else if (result?.status === 'saved') {
+                setScheduleConflict(prev => (prev?.date === targetDate ? null : prev));
+            }
+            return result;
+        } finally {
+            inFlightSavesRef.current = Math.max(0, inFlightSavesRef.current - 1);
+        }
+    }, [addToLog]);
 
     const updateSchedule = useCallback(async (newSchedule, logAction = null) => {
         setSchedule(newSchedule);
         if (logAction) addToLog(logAction, 'action');
-        await api.saveSchedule(planDate, newSchedule);
-    }, [planDate, addToLog]);
+        return persistSchedule(planDate, newSchedule);
+    }, [planDate, addToLog, persistSchedule]);
+
+    const resolveConflictLoadLatest = useCallback(async () => {
+        setScheduleConflict(null);
+        await loadDayData(planDate, { silent: false, includeShared: true });
+        addToLog('Loaded latest schedule from another device', 'info');
+    }, [planDate, loadDayData, addToLog]);
+
+    const resolveConflictKeepMine = useCallback(async () => {
+        const conflict = scheduleConflictRef.current;
+        if (!conflict) return true;
+        const result = await persistSchedule(conflict.date, conflict.localSchedule, { force: true });
+        if (result?.status === 'saved') {
+            setScheduleConflict(null);
+            addToLog('Saved your version of the schedule', 'success');
+            return true;
+        }
+        return false;
+    }, [persistSchedule, addToLog]);
 
     const generateSchedule = useCallback(() => {
         const newSchedule = genScheduleAlgo(employees, rules, coverageRules);
@@ -260,7 +378,7 @@ export const PlannerProvider = ({ children }) => {
         const nextSchedule = schedule.filter(s => s.employeeId !== id);
         if (nextSchedule.length !== schedule.length) {
             setSchedule(nextSchedule);
-            api.saveSchedule(planDate, nextSchedule);
+            persistSchedule(planDate, nextSchedule);
         }
         await api.deleteEmployee(id);
         addToLog('Removed employee', 'warning');
@@ -476,6 +594,7 @@ export const PlannerProvider = ({ children }) => {
         [rules, coverageRules, roleColors]
     );
     const paramsDirty = isDraftDirty(paramDraft, savedParams);
+    useEffect(() => { paramsDirtyRef.current = paramsDirty; }, [paramsDirty]);
     const paramsView = paramsDirty ? paramDraft : savedParams;
     const paramsError = paramsDirty ? validateDraft(paramDraft) : null;
 
@@ -563,7 +682,12 @@ export const PlannerProvider = ({ children }) => {
         activityLog,
         isLoading,
         isDayLoading,
+        isRefreshing,
+        refreshCurrentDay,
         loadedDate,
+        scheduleConflict,
+        resolveConflictLoadLatest,
+        resolveConflictKeepMine,
         paramsView,
         paramsDirty,
         paramsError,

@@ -131,7 +131,7 @@ export const AuthProvider = ({ children }) => {
     };
 
     const signOut = async () => {
-        const { error } = await supabase.auth.signOut();
+        const { error } = await supabase.auth.signOut({ scope: 'local' });
         // Use loose check for 403 or message content to catch "AuthSessionMissingError"
         if (error && error.status != 403 && !error.message?.includes('session missing')) {
             throw error;

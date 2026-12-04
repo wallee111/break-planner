@@ -3,7 +3,7 @@ import { addMinutes, differenceInMinutes, format } from 'date-fns';
 import { Trash2, RotateCw } from 'lucide-react';
 import { BreakBlock } from './BreakBlock';
 import { SIDEBAR_WIDTH } from '../../../utils/constants';
-import { parseShiftRange, formatHHmm } from '../../../utils/time';
+import { parseShiftRange } from '../../../utils/time';
 import { getEmployeeSegments, getTotalWorkedMinutes } from '../../../utils/scheduler';
 
 /**
@@ -33,8 +33,10 @@ export const TimelineRow = ({
   onBreakMouseDown,
   onHoverBreak,
   onLeaveBreak,
+  onHoverShift,
+  onLeaveShift,
   onUnlinkBreak,
-  onMergeBreaks,
+  mergePreview,
   selectedBreak,
   onSelectBreak
 }) => {
@@ -208,6 +210,8 @@ export const TimelineRow = ({
               cursor: 'move'
             }}
             onMouseDown={(e) => onShiftMoveStart(e, emp.id, shiftStart, shiftEnd)}
+            onMouseEnter={onHoverShift}
+            onMouseLeave={onLeaveShift}
           >
             {/* Multi-segment colored role blocks (shows exact role windows & leaves off-duty gaps transparent) */}
             {hasMultiSegments && parsedSegments.map((seg, idx) => {
@@ -245,74 +249,48 @@ export const TimelineRow = ({
               onMouseDown={(e) => onShiftResizeStart(e, emp.id, 'END', shiftStart, shiftEnd)}
             />
 
-            {/* Shift Details Tooltip */}
-            <div className={`${dragState ? 'hidden' : 'hidden group-hover/shift:block'} absolute bottom-full left-1/2 -translate-x-1/2 mb-2 bg-slate-800 text-white text-[10px] p-2.5 rounded-lg shadow-lg z-50 w-max max-w-xs pointer-events-none`}>
-              <div className="font-bold border-b border-slate-600 pb-1 mb-1 text-center">
-                {emp.startTime} – {emp.endTime} ({durationHrs}h)
-              </div>
-
-              {parsedSegments && parsedSegments.length > 0 && (
-                <div className="space-y-0.5 mb-1.5 pb-1.5 border-b border-slate-700">
-                  {parsedSegments.map((seg, idx) => (
-                    <div key={idx} className="flex items-center justify-between gap-3">
-                      <span className="flex items-center gap-1.5">
-                        <span
-                          className="w-2 h-2 rounded-full shrink-0"
-                          style={{ backgroundColor: roleColors?.[seg.roles[0]] || '#94a3b8' }}
-                        />
-                        <span>{seg.roles[0] || 'Staff'}</span>
-                        {seg.note && <span className="text-slate-400">· {seg.note}</span>}
-                      </span>
-                      <span className="font-mono text-slate-300">
-                        {format(seg.start, 'HH:mm')}–{format(seg.end, 'HH:mm')}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {empSchedule.breaks.length === 0 ? (
-                <div className="text-slate-400 italic">No breaks</div>
-              ) : (
-                empSchedule.breaks.map((b, idx) => {
-                  const isMeal = b.type === 'meal' || b.type === 'unpaid';
-                  const label = b.type === 'merged' ? 'Merged' : (isMeal ? 'Meal' : 'Rest');
-                  return (
-                    <div key={b.id || idx} className="flex justify-between gap-3">
-                      <span className={isMeal ? 'text-orange-200' : 'text-indigo-300'}>
-                        {label} ({b.duration}m)
-                      </span>
-                      <span className="font-mono">
-                        {formatHHmm(b.startTime)} – {formatHHmm(b.endTime)}
-                      </span>
-                    </div>
-                  );
-                })
-              )}
-              <div className="absolute top-full left-1/2 -translate-x-1/2 border-[4px] border-transparent border-t-slate-800" />
-            </div>
-
             {/* Break Blocks */}
-            {empSchedule?.breaks.map(brk => (
-              <BreakBlock
-                key={brk.id}
-                brk={brk}
-                empId={emp.id}
-                empSchedule={empSchedule}
-                shiftStart={shiftStart}
-                shiftEnd={shiftEnd}
-                minWidth={minWidth}
-                dragState={dragState}
-                hoveredBreakId={hoveredBreakId}
-                isSelected={selectedBreak?.empId === emp.id && selectedBreak?.breakId === brk.id}
-                onSelect={() => onSelectBreak({ empId: emp.id, breakId: brk.id })}
-                onMouseEnter={() => onHoverBreak(brk.id)}
-                onMouseLeave={() => onLeaveBreak()}
-                onMouseDown={(e) => onBreakMouseDown(e, brk, emp.id, shiftStart, shiftEnd)}
-                onUnlink={onUnlinkBreak}
-                onMerge={onMergeBreaks}
+            {empSchedule?.breaks.map(brk => {
+              let mergeRole = null;
+              if (mergePreview) {
+                if (brk.id === mergePreview.draggedBreakId) {
+                  mergeRole = mergePreview.side;
+                } else if (brk.id === mergePreview.targetBreakId) {
+                  mergeRole = mergePreview.side === 'left' ? 'right' : 'left';
+                }
+              }
+              return (
+                <BreakBlock
+                  key={brk.id}
+                  brk={brk}
+                  empId={emp.id}
+                  empSchedule={empSchedule}
+                  shiftStart={shiftStart}
+                  shiftEnd={shiftEnd}
+                  minWidth={minWidth}
+                  dragState={dragState}
+                  hoveredBreakId={hoveredBreakId}
+                  isSelected={selectedBreak?.empId === emp.id && selectedBreak?.breakId === brk.id}
+                  onSelect={() => onSelectBreak({ empId: emp.id, breakId: brk.id })}
+                  onMouseEnter={() => onHoverBreak(brk.id)}
+                  onMouseLeave={() => onLeaveBreak()}
+                  onMouseDown={(e) => onBreakMouseDown(e, brk, emp.id, shiftStart, shiftEnd)}
+                  onUnlink={onUnlinkBreak}
+                  mergeRole={mergeRole}
+                />
+              );
+            })}
+
+            {/* Combined outer border preview when holding a dragged break next to another for 0.2s */}
+            {mergePreview && shiftStart && (
+              <div
+                className="absolute top-1 bottom-1 rounded-md border-2 border-dashed border-indigo-500 ring-2 ring-indigo-400/40 bg-indigo-50/15 pointer-events-none z-[55]"
+                style={{
+                  left: differenceInMinutes(mergePreview.mergedStart, shiftStart) * minWidth,
+                  width: differenceInMinutes(mergePreview.mergedEnd, mergePreview.mergedStart) * minWidth
+                }}
               />
-            ))}
+            )}
           </div>
         )}
       </div>

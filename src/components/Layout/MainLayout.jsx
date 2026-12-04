@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Calendar, Users, Settings, BarChart2, CheckCircle2 } from 'lucide-react';
+import { Calendar, Users, Settings, BarChart2, CheckCircle2, RotateCw, AlertTriangle } from 'lucide-react';
 import { cn } from '../../utils/cn';
 import { usePlanner } from '../../context/PlannerContext';
 import { UnsavedChangesBar, LeaveWithUnsavedDialog } from './UnsavedChanges';
@@ -13,12 +13,23 @@ const navItems = [
 
 export const MainLayout = ({ children }) => {
     const [activeTab, setActiveTab] = React.useState('schedule');
-    const { paramsDirty, paramsError, saveParams, discardParams } = usePlanner();
+    const {
+        paramsDirty,
+        paramsError,
+        saveParams,
+        discardParams,
+        isRefreshing,
+        refreshCurrentDay,
+        scheduleConflict,
+        resolveConflictLoadLatest,
+        resolveConflictKeepMine
+    } = usePlanner();
 
     // Unsaved Parameters edits: tab the user tried to open (dialog open while set)
     const [pendingTab, setPendingTab] = useState(null);
     const [saving, setSaving] = useState(false);
     const [saveFailed, setSaveFailed] = useState(false);
+    const [resolvingConflict, setResolvingConflict] = useState(false);
 
     const onParams = activeTab === 'rules';
     const showBar = onParams && paramsDirty;
@@ -118,14 +129,68 @@ export const MainLayout = ({ children }) => {
             {/* Main Content (extra bottom padding while the save bar is up so it never covers the last card) */}
             <main className={cn('flex-1 min-w-0 overflow-x-clip md:ml-52 p-4 lg:p-6 transition-[padding] duration-300', showBar && 'pb-32')}>
                 <div className={cn('mx-auto', activeTab === 'schedule' ? 'w-full space-y-4' : 'max-w-5xl space-y-8')}>
-                    <header className={activeTab === 'schedule' ? 'mb-2' : 'mb-8'}>
-                        <h1 className="text-2xl lg:text-3xl font-bold text-slate-900">
-                            {navItems.find(t => t.id === activeTab)?.label}
-                        </h1>
-                        {activeTab !== 'schedule' && (
-                            <p className="text-slate-500 mt-2">Manage your team and generate optimized schedules.</p>
+                    <header className={cn('flex items-start justify-between gap-4', activeTab === 'schedule' ? 'mb-2' : 'mb-8')}>
+                        <div>
+                            <h1 className="text-2xl lg:text-3xl font-bold text-slate-900">
+                                {navItems.find(t => t.id === activeTab)?.label}
+                            </h1>
+                            {activeTab !== 'schedule' && (
+                                <p className="text-slate-500 mt-2">Manage your team and generate optimized schedules.</p>
+                            )}
+                        </div>
+                        {activeTab !== 'profile' && (
+                            <button
+                                type="button"
+                                onClick={() => refreshCurrentDay({ silent: false })}
+                                disabled={isRefreshing}
+                                title="Reload latest saved data from the cloud"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 transition-colors shrink-0"
+                            >
+                                <RotateCw className={cn('w-4 h-4', isRefreshing && 'animate-spin')} />
+                                <span>{isRefreshing ? 'Refreshing…' : 'Refresh'}</span>
+                            </button>
                         )}
                     </header>
+
+                    {scheduleConflict && (
+                        <div
+                            role="alert"
+                            className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-sm shadow-sm"
+                        >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
+                                <span>
+                                    This schedule was updated on another device. Your latest change wasn&apos;t saved to avoid overwriting it.
+                                </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                    type="button"
+                                    disabled={resolvingConflict}
+                                    onClick={async () => {
+                                        setResolvingConflict(true);
+                                        try { await resolveConflictLoadLatest(); }
+                                        finally { setResolvingConflict(false); }
+                                    }}
+                                    className="px-3 py-1.5 rounded-lg font-medium bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-50 transition-colors"
+                                >
+                                    Load latest
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={resolvingConflict}
+                                    onClick={async () => {
+                                        setResolvingConflict(true);
+                                        try { await resolveConflictKeepMine(); }
+                                        finally { setResolvingConflict(false); }
+                                    }}
+                                    className="px-3 py-1.5 rounded-lg font-medium bg-white text-amber-900 border border-amber-300 hover:bg-amber-100 disabled:opacity-50 transition-colors"
+                                >
+                                    Keep mine
+                                </button>
+                            </div>
+                        </div>
+                    )}
 
                     {children(activeTab, requestTab)}
                 </div>

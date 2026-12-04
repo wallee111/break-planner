@@ -2,9 +2,10 @@ import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import { parse, format, addMinutes, addDays, differenceInMinutes, setHours, setMinutes, startOfDay } from 'date-fns';
 import { Play, AlertTriangle, Plus, RefreshCw, CalendarDays, ChevronLeft, ChevronRight } from 'lucide-react';
 
-import { calculateBreaks, getEmployeeSegments } from '../../utils/scheduler';
+import { calculateBreaks, getEmployeeSegments, getTotalWorkedMinutes } from '../../utils/scheduler';
 import { toLocalDateKey } from '../../utils/scheduleSerialization';
-import { roundToNearest15, toTimeMs, parseShiftRange } from '../../utils/time';
+import { roundToNearest15, toTimeMs, parseShiftRange, formatHHmm } from '../../utils/time';
+import { findAdjacentMergeTarget, shiftBreakTo, combineBreaks } from '../../utils/breakMerge';
 import { usePlanner } from '../../context/PlannerContext';
 import { Button } from '../ui/Button';
 import { LaborChart } from './LaborChart';
@@ -66,6 +67,9 @@ export const TimelineView = ({ onNavigate }) => {
   const [swapCandidate, setSwapCandidate] = useState(null);
   const [containerWidth, setContainerWidth] = useState(1000);
   const [selectedBreak, setSelectedBreak] = useState(null);
+  const [hoveredShiftEmpId, setHoveredShiftEmpId] = useState(null);
+  const [armedMergePreview, setArmedMergePreview] = useState(null);
+  const mergePreviewRef = useRef(null);
 
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncStatus, setSyncStatus] = useState(null);
@@ -97,6 +101,7 @@ export const TimelineView = ({ onNavigate }) => {
     if (!key || dateLocked) return;
     setSyncStatus(null);
     setSelectedBreak(null);
+    setHoveredShiftEmpId(null);
     setDismissedWarnings(new Set());
     setPlanDate(key);
   }, [dateLocked, setPlanDate]);
@@ -374,6 +379,58 @@ export const TimelineView = ({ onNavigate }) => {
     });
   }, [minWidth]);
 
+  // Detect when a dragged break is held adjacent to another break for 200ms
+  const activeMergeCandidate = useMemo(() => {
+    if (dragState?.type !== DRAG_TYPES.MOVE_BREAK) return null;
+    const dragMinWidth = dragState.minWidth || minWidth;
+    const dX = dragState.currentX - dragState.initialX;
+    let snappedStart = roundToNearest15(addMinutes(dragState.originalStartTime, dX / dragMinWidth));
+    if (dragState.shiftStart && snappedStart < dragState.shiftStart) snappedStart = dragState.shiftStart;
+    if (dragState.shiftEnd) {
+      const latestStart = addMinutes(dragState.shiftEnd, -dragState.duration);
+      if (snappedStart > latestStart) snappedStart = latestStart;
+    }
+
+    const empSchedule = schedule.find(s => s.employeeId === dragState.empId);
+    const match = findAdjacentMergeTarget(
+      empSchedule?.breaks,
+      dragState.breakId,
+      snappedStart,
+      dragState.duration,
+      dX
+    );
+    if (!match) return null;
+
+    return {
+      key: `${dragState.empId}:${dragState.breakId}:${match.target.id}:${snappedStart.getTime()}`,
+      empId: dragState.empId,
+      draggedBreakId: dragState.breakId,
+      targetBreakId: match.target.id,
+      draggedStart: snappedStart,
+      mergedStart: match.mergedStart,
+      mergedEnd: match.mergedEnd,
+      side: match.side
+    };
+  }, [dragState, minWidth, schedule]);
+
+  useEffect(() => {
+    if (!activeMergeCandidate) return;
+    const timer = setTimeout(() => {
+      setArmedMergePreview(activeMergeCandidate);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [activeMergeCandidate]);
+
+  const mergePreview = (
+    armedMergePreview &&
+    activeMergeCandidate &&
+    armedMergePreview.key === activeMergeCandidate.key
+  ) ? armedMergePreview : null;
+
+  useEffect(() => {
+    mergePreviewRef.current = mergePreview;
+  }, [mergePreview]);
+
   // Attach global drag listeners ONLY while a drag is active (never re-attached per pixel)
   const isDragging = Boolean(dragState);
   useEffect(() => {
@@ -503,63 +560,80 @@ export const TimelineView = ({ onNavigate }) => {
           updateSchedule(newSched, 'Resized Shift End');
         }
       } else if (currentDrag.type === DRAG_TYPES.MOVE_BREAK) {
-        const dX = e.clientX - currentDrag.initialX;
-        let newStartTime = roundToNearest15(addMinutes(currentDrag.originalStartTime, dX / dragMinWidth));
+        const armedMerge = mergePreviewRef.current;
 
-        // Clamp break strictly within the employee's shift boundaries
-        if (currentDrag.shiftStart && newStartTime < currentDrag.shiftStart) {
-          newStartTime = currentDrag.shiftStart;
-        }
-        if (currentDrag.shiftEnd) {
-          const latestStart = addMinutes(currentDrag.shiftEnd, -currentDrag.duration);
-          if (newStartTime > latestStart) newStartTime = latestStart;
-        }
-
-        if (!isNaN(newStartTime.getTime()) && newStartTime.getTime() !== currentDrag.originalStartTime.getTime()) {
+        if (
+          armedMerge &&
+          armedMerge.empId === currentDrag.empId &&
+          armedMerge.draggedBreakId === currentDrag.breakId
+        ) {
           const currentSchedule = scheduleRef.current;
           const empScheduleIndex = currentSchedule.findIndex(s => s.employeeId === currentDrag.empId);
           if (empScheduleIndex !== -1) {
             const newSchedule = [...currentSchedule];
             const empBreaks = [...newSchedule[empScheduleIndex].breaks];
-            const bIdx = empBreaks.findIndex(b => b.id === currentDrag.breakId);
+            const draggedBreak = empBreaks.find(b => b.id === armedMerge.draggedBreakId);
+            const targetBreak = empBreaks.find(b => b.id === armedMerge.targetBreakId);
 
-            if (bIdx !== -1) {
-              const targetBreakIndex = empBreaks.findIndex(b =>
-                b.id !== currentDrag.breakId &&
-                Math.abs(differenceInMinutes(b.startTime, newStartTime)) < 15
+            if (draggedBreak && targetBreak) {
+              const movedDragged = shiftBreakTo(draggedBreak, armedMerge.draggedStart);
+              const mergedBreak = combineBreaks(movedDragged, targetBreak);
+              const updatedBreaks = empBreaks.filter(
+                b => b.id !== draggedBreak.id && b.id !== targetBreak.id
               );
+              updatedBreaks.push(mergedBreak);
+              updatedBreaks.sort((a, b) => toTimeMs(a.startTime) - toTimeMs(b.startTime));
+              newSchedule[empScheduleIndex] = { ...newSchedule[empScheduleIndex], breaks: updatedBreaks };
+              updateSchedule(newSchedule, 'Merged Breaks');
+            }
+          }
+        } else {
+          const dX = e.clientX - currentDrag.initialX;
+          let newStartTime = roundToNearest15(addMinutes(currentDrag.originalStartTime, dX / dragMinWidth));
 
-              if (targetBreakIndex !== -1) {
-                const targetBreak = empBreaks[targetBreakIndex];
-                const originalStart = currentDrag.originalStartTime;
+          // Clamp break strictly within the employee's shift boundaries
+          if (currentDrag.shiftStart && newStartTime < currentDrag.shiftStart) {
+            newStartTime = currentDrag.shiftStart;
+          }
+          if (currentDrag.shiftEnd) {
+            const latestStart = addMinutes(currentDrag.shiftEnd, -currentDrag.duration);
+            if (newStartTime > latestStart) newStartTime = latestStart;
+          }
 
-                empBreaks[bIdx] = {
-                  ...empBreaks[bIdx],
-                  startTime: targetBreak.startTime,
-                  endTime: addMinutes(targetBreak.startTime, empBreaks[bIdx].duration)
-                };
+          if (!isNaN(newStartTime.getTime()) && newStartTime.getTime() !== currentDrag.originalStartTime.getTime()) {
+            const currentSchedule = scheduleRef.current;
+            const empScheduleIndex = currentSchedule.findIndex(s => s.employeeId === currentDrag.empId);
+            if (empScheduleIndex !== -1) {
+              const newSchedule = [...currentSchedule];
+              const empBreaks = [...newSchedule[empScheduleIndex].breaks];
+              const bIdx = empBreaks.findIndex(b => b.id === currentDrag.breakId);
 
-                empBreaks[targetBreakIndex] = {
-                  ...empBreaks[targetBreakIndex],
-                  startTime: originalStart,
-                  endTime: addMinutes(originalStart, targetBreak.duration)
-                };
-              } else {
-                empBreaks[bIdx] = {
-                  ...empBreaks[bIdx],
-                  startTime: newStartTime,
-                  endTime: addMinutes(newStartTime, currentDrag.duration)
-                };
+              if (bIdx !== -1) {
+                const targetBreakIndex = empBreaks.findIndex(b =>
+                  b.id !== currentDrag.breakId &&
+                  Math.abs(differenceInMinutes(b.startTime, newStartTime)) < 15
+                );
+
+                if (targetBreakIndex !== -1) {
+                  const targetBreak = empBreaks[targetBreakIndex];
+                  const originalStart = currentDrag.originalStartTime;
+
+                  empBreaks[bIdx] = shiftBreakTo(empBreaks[bIdx], targetBreak.startTime);
+                  empBreaks[targetBreakIndex] = shiftBreakTo(targetBreak, originalStart);
+                } else {
+                  empBreaks[bIdx] = shiftBreakTo(empBreaks[bIdx], newStartTime);
+                }
+
+                empBreaks.sort((a, b) => toTimeMs(a.startTime) - toTimeMs(b.startTime));
+                newSchedule[empScheduleIndex] = { ...newSchedule[empScheduleIndex], breaks: empBreaks };
+                updateSchedule(newSchedule, targetBreakIndex !== -1 ? 'Swapped Breaks' : 'Moved Break');
               }
-
-              empBreaks.sort((a, b) => toTimeMs(a.startTime) - toTimeMs(b.startTime));
-              newSchedule[empScheduleIndex] = { ...newSchedule[empScheduleIndex], breaks: empBreaks };
-              updateSchedule(newSchedule, targetBreakIndex !== -1 ? 'Swapped Breaks' : 'Moved Break');
             }
           }
         }
       }
 
+      setArmedMergePreview(null);
       setDragState(null);
     };
 
@@ -575,41 +649,6 @@ export const TimelineView = ({ onNavigate }) => {
   // ==========================================================================
   // BREAK OPERATIONS
   // ==========================================================================
-
-  const handleMergeBreaks = useCallback((empId, break1, break2) => {
-    const currentSchedule = scheduleRef.current;
-    const empScheduleIndex = currentSchedule.findIndex(s => s.employeeId === empId);
-    if (empScheduleIndex === -1) return;
-
-    const newSchedule = [...currentSchedule];
-    const empBreaks = [...newSchedule[empScheduleIndex].breaks];
-
-    const parts = [
-      ...(break1.subBreaks || [break1]),
-      ...(break2.subBreaks || [break2])
-    ].sort((a, b) => toTimeMs(a.startTime) - toTimeMs(b.startTime));
-
-    const firstStart = parts[0].startTime;
-    const startDate = firstStart instanceof Date ? firstStart : parse(firstStart, 'HH:mm', new Date());
-    const totalDuration = parts.reduce((acc, b) => acc + b.duration, 0);
-    const endDate = addMinutes(startDate, totalDuration);
-
-    const mergedBreak = {
-      id: `merged-${Date.now()}`,
-      type: 'merged',
-      startTime: startDate,
-      endTime: endDate,
-      duration: totalDuration,
-      subBreaks: parts
-    };
-
-    const updatedBreaks = empBreaks.filter(b => b.id !== break1.id && b.id !== break2.id);
-    updatedBreaks.push(mergedBreak);
-    updatedBreaks.sort((a, b) => toTimeMs(a.startTime) - toTimeMs(b.startTime));
-
-    newSchedule[empScheduleIndex] = { ...newSchedule[empScheduleIndex], breaks: updatedBreaks };
-    updateSchedule(newSchedule, 'Merged Breaks');
-  }, [updateSchedule]);
 
   const unlinkBreak = useCallback((empId, breakId) => {
     const currentSchedule = scheduleRef.current;
@@ -857,6 +896,78 @@ export const TimelineView = ({ onNavigate }) => {
 
         {/* Employee Rows */}
         <div className="w-full relative">
+          {/* Fixed Shift Details Pop-up (top-right of timeline) */}
+          {(() => {
+            if (!hoveredShiftEmpId || dragState) return null;
+            const hoveredEmp = displayedEmployees.find(e => e.id === hoveredShiftEmpId);
+            const hoveredSched = schedule.find(s => s.employeeId === hoveredShiftEmpId);
+            if (!hoveredEmp || !hoveredSched) return null;
+
+            const refDate = new Date();
+            const parsedRange = parseShiftRange(hoveredEmp.startTime, hoveredEmp.endTime, refDate);
+            const isValidShift = Boolean(parsedRange?.start && parsedRange?.end);
+            const parsedSegments = isValidShift && Array.isArray(hoveredEmp.segments) && hoveredEmp.segments.length > 0
+              ? getEmployeeSegments(hoveredEmp, refDate)
+              : null;
+            const workedMins = isValidShift ? getTotalWorkedMinutes(hoveredEmp, refDate) : 0;
+            const durationHrs = Math.round((workedMins / 60) * 100) / 100;
+
+            return (
+              <div className="absolute top-2 right-2 bg-slate-800/95 text-white text-[11px] p-2.5 rounded-lg shadow-lg z-50 w-max min-w-[13.5rem] max-w-xs pointer-events-none border border-slate-700/60">
+                <div className="flex items-center justify-center gap-1.5 font-bold border-b border-slate-600 pb-1 mb-1.5">
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: hoveredEmp.avatarColor || '#94a3b8' }}
+                  />
+                  <span className="truncate">{hoveredEmp.name}</span>
+                  <span className="text-slate-400 font-normal">·</span>
+                  <span className="whitespace-nowrap">
+                    {hoveredEmp.startTime} – {hoveredEmp.endTime} ({durationHrs}h)
+                  </span>
+                </div>
+
+                {parsedSegments && parsedSegments.length > 0 && (
+                  <div className="space-y-0.5 mb-1.5 pb-1.5 border-b border-slate-700">
+                    {parsedSegments.map((seg, idx) => (
+                      <div key={idx} className="flex items-center justify-between gap-3">
+                        <span className="flex items-center gap-1.5">
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: roleColors?.[seg.roles[0]] || '#94a3b8' }}
+                          />
+                          <span>{seg.roles[0] || 'Staff'}</span>
+                          {seg.note && <span className="text-slate-400">· {seg.note}</span>}
+                        </span>
+                        <span className="font-mono text-slate-300">
+                          {format(seg.start, 'HH:mm')}–{format(seg.end, 'HH:mm')}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {hoveredSched.breaks.length === 0 ? (
+                  <div className="text-slate-400 italic">No breaks</div>
+                ) : (
+                  hoveredSched.breaks.map((b, idx) => {
+                    const isMeal = b.type === 'meal' || b.type === 'unpaid';
+                    const label = b.type === 'merged' ? 'Merged' : (isMeal ? 'Meal' : 'Rest');
+                    return (
+                      <div key={b.id || idx} className="flex justify-between gap-3">
+                        <span className={isMeal ? 'text-orange-200' : 'text-indigo-300'}>
+                          {label} ({b.duration}m)
+                        </span>
+                        <span className="font-mono">
+                          {formatHHmm(b.startTime)} – {formatHHmm(b.endTime)}
+                        </span>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            );
+          })()}
+
           <ValidationOverlay
             validationErrors={visibleErrors}
             startHour={startHour}
@@ -907,8 +1018,10 @@ export const TimelineView = ({ onNavigate }) => {
               onBreakMouseDown={handleBreakMouseDown}
               onHoverBreak={setHoveredBreakId}
               onLeaveBreak={() => setHoveredBreakId(null)}
+              onHoverShift={() => setHoveredShiftEmpId(emp.id)}
+              onLeaveShift={() => setHoveredShiftEmpId(prev => (prev === emp.id ? null : prev))}
               onUnlinkBreak={unlinkBreak}
-              onMergeBreaks={handleMergeBreaks}
+              mergePreview={mergePreview?.empId === emp.id ? mergePreview : null}
               selectedBreak={selectedBreak}
               onSelectBreak={setSelectedBreak}
             />

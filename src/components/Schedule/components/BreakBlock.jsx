@@ -1,6 +1,6 @@
 import React from 'react';
 import { addMinutes, differenceInMinutes, format, parse } from 'date-fns';
-import { Link, Unlink2 } from 'lucide-react';
+import { Unlink2 } from 'lucide-react';
 import { roundToNearest15, toTimeMs, formatHHmm } from '../../../utils/time';
 
 const formatDuration = (minutes) => {
@@ -33,13 +33,12 @@ export const BreakBlock = ({
   onMouseLeave,
   onMouseDown,
   onUnlink,
-  onMerge
+  mergeRole = null
 }) => {
   const isDragging = dragState?.type === 'MOVE_BREAK' && dragState.breakId === brk.id;
   const isHovering = hoveredBreakId === brk.id;
 
   const breakStartDate = toDate(brk.startTime);
-  const breakEndDate = toDate(brk.endTime);
 
   // Calculate visual position (clamped to [shiftStart, shiftEnd - duration])
   let visualLeft;
@@ -72,22 +71,6 @@ export const BreakBlock = ({
     }
     return 'bg-orange-100 border-orange-200 text-orange-700';
   };
-
-  // Find immediately following break within 30 minutes for clickable Merge action
-  const mergeCandidate = (() => {
-    if (isDragging || (!isHovering && !isSelected) || !empSchedule?.breaks) return null;
-    const sortedOthers = [...empSchedule.breaks]
-      .filter(b => b.id !== brk.id)
-      .sort((a, b) => toTimeMs(a.startTime) - toTimeMs(b.startTime));
-    const myEndMs = breakEndDate.getTime();
-    const next = sortedOthers.find(b => toTimeMs(b.startTime) >= myEndMs - 5 * 60000);
-    if (!next) return null;
-    const gapMins = differenceInMinutes(toDate(next.startTime), breakEndDate);
-    if (gapMins <= 30 && gapMins >= -5) {
-      return { next, gapMins };
-    }
-    return null;
-  })();
 
   // Render gap measurements during drag
   const renderDragOverlay = () => {
@@ -157,7 +140,12 @@ export const BreakBlock = ({
     if (onSelect) onSelect();
   };
 
-  const selectionClasses = isSelected ? 'ring-2 ring-indigo-500 ring-offset-1' : '';
+  const selectionClasses = (isSelected && !mergeRole) ? 'ring-2 ring-indigo-500 ring-offset-1' : '';
+  const mergeClasses = mergeRole === 'left'
+    ? 'rounded-r-none border-r-0 shadow-none'
+    : mergeRole === 'right'
+      ? 'rounded-l-none border-l-0 shadow-none'
+      : '';
 
   return (
     <div
@@ -165,12 +153,12 @@ export const BreakBlock = ({
       onMouseLeave={onMouseLeave}
       onMouseDown={onMouseDown}
       onClick={handleClick}
-      className={`absolute top-1 bottom-1 rounded-md shadow-sm border flex items-center justify-center text-[10px] font-bold cursor-grab active:cursor-grabbing ${getBreakClasses()} ${selectionClasses}`}
+      className={`absolute top-1 bottom-1 rounded-md shadow-sm border flex items-center justify-center text-[10px] font-bold cursor-grab active:cursor-grabbing ${getBreakClasses()} ${selectionClasses} ${mergeClasses}`}
       style={{
         left: visualLeft,
         width: width,
         transition: isDragging ? 'none' : 'all 0.2s ease',
-        zIndex: (isDragging || isHovering || isSelected) ? 50 : 10
+        zIndex: (isDragging || isHovering || isSelected || mergeRole) ? 50 : 10
       }}
       title={`${brk.type} break${isSelected ? ' (Use ← → to move, Tab for next, Esc to deselect)' : ''}`}
     >
@@ -187,22 +175,6 @@ export const BreakBlock = ({
           title="Unlink merged breaks"
         >
           <Unlink2 className="w-3 h-3" />
-        </button>
-      )}
-
-      {/* Merge button when another break is adjacent (≤30m away) */}
-      {mergeCandidate && (
-        <button
-          type="button"
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            onMerge(empId, brk, mergeCandidate.next);
-          }}
-          className="absolute top-1/2 -translate-y-1/2 -right-3 z-[60] bg-white border border-indigo-200 rounded-full p-1 shadow-sm hover:scale-110 hover:border-indigo-500 transition-all text-indigo-500 hover:text-indigo-700"
-          title="Merge with next break"
-        >
-          <Link className="w-3 h-3" />
         </button>
       )}
 
